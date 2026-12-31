@@ -3,6 +3,7 @@ mod batch;
 mod catalog;
 mod discovery;
 mod distribute;
+mod history;
 mod package;
 mod projects;
 mod reader;
@@ -25,6 +26,8 @@ use std::{
 };
 
 enum Update {
+    History(Vec<batch::Record>),
+    Undone(String),
     Diff(u64, String),
     Watch(u64, PathBuf, u64),
     Sample(PathBuf, String),
@@ -57,6 +60,7 @@ enum Row {
 }
 use batch::CopyPlan;
 struct Client {
+    history: history::History,
     batch: distribute::Batch,
     diff: package::Diff,
     filters: availability::Filter,
@@ -100,6 +104,7 @@ impl Client {
         Self {
             filters: Default::default(),
             states: Default::default(),
+            history: Default::default(),
             batch: Default::default(),
             diff: Default::default(),
             watch: Default::default(),
@@ -478,7 +483,23 @@ impl Client {
                 Update::Preview(id, items) if id == self.batch.generation => {
                     self.batch.preview = Some(items)
                 }
+                Update::History(rows) => {
+                    let alert = rows.iter().any(history::unresolved)
+                        && !self.history.rows.iter().any(history::unresolved);
+                    self.history.rows = rows;
+                    if alert {
+                        ui.open_dialog("history")
+                    }
+                }
+                Update::Undone(msg) => {
+                    self.copying = false;
+                    self.history.message = msg;
+                    self.history_load(ui);
+                    self.quick(ui, None);
+                    ui.open_dialog("undo-result")
+                }
                 Update::Finished(results) => {
+                    self.history_load(ui);
                     self.copying = false;
                     let successes = results.iter().filter(|r| r.state == "成功").count();
                     self.status = format!(
@@ -514,6 +535,7 @@ impl App for Client {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if !self.started {
             self.started = true;
+            self.history_load(ui);
             self.boot(ui)
         }
         self.poll(ui);

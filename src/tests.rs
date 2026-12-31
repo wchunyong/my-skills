@@ -523,3 +523,37 @@ fn drag_selection_uses_visible_items() {
     app.mark(1, true, false);
     assert_eq!(app.batch.marked.len(), 2);
 }
+#[test]
+fn persisted_batch_undo_protects_edits_and_references() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let log = h.join("log");
+    let plan = batch_fixture(&h);
+    let roots = Roots {
+        projects: vec![h.join("B"), h.join("C")],
+        ..Default::default()
+    };
+    batch::execute(&log, batch::inspect(&plan, &roots), &AtomicBool::default());
+    let mut records = history::read(&log);
+    records.retain(|r| r.state == "成功");
+    assert_eq!(records.len(), 4);
+    let data = catalog::scan(&h, &roots, &AtomicBool::default());
+    assert!(history::undo(&log, &mut records[0], &Roots::default(), &data).is_err());
+    let changed = records[0].item.dst.join("scripts/run.py");
+    fs::write(&changed, "changed").unwrap();
+    assert!(history::undo(&log, &mut records[0], &roots, &data).is_err());
+    assert_eq!(fs::read_to_string(&changed).unwrap(), "changed");
+    fs::write(changed, "print('test')").unwrap();
+    #[cfg(unix)]
+    {
+        let link = h.join("C/.agents/skills/new-link");
+        std::os::unix::fs::symlink(&records[0].item.dst, &link).unwrap();
+        let live = catalog::scan(&h, &roots, &AtomicBool::default());
+        assert!(history::undo(&log, &mut records[0], &roots, &live).is_err());
+        fs::remove_file(link).unwrap();
+    }
+    let status = history::undo_many(&log, records, roots, data);
+    assert!(status.contains("已撤销 4"), "{status}");
+    assert_eq!(fs::read_dir(h.join("B/.agents/skills")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(h.join("C/.agents/skills")).unwrap().count(), 1);
+}
