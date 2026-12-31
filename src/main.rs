@@ -1,4 +1,5 @@
 mod catalog;
+mod discovery;
 mod reader;
 mod sources;
 mod transfer;
@@ -19,6 +20,7 @@ use std::{
 
 enum Update {
     Sample(PathBuf, String),
+    Progress(u64, String, Option<Catalog>),
     Scan(u64, Catalog),
     Tree(u64, PathBuf, Result<Vec<FileRow>, String>),
     File(u64, Result<Document, String>),
@@ -50,6 +52,7 @@ struct CopyPlan {
     agent: usize,
 }
 struct Client {
+    discovery: discovery::Discovery,
     sample: String,
     extra: sources::Source,
     roots: Roots,
@@ -84,6 +87,7 @@ impl Client {
     fn new(roots: Roots) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            discovery: Default::default(),
             sample: String::new(),
             extra: Default::default(),
             roots,
@@ -129,8 +133,21 @@ impl Client {
         let stop = self.stop.clone();
         let roots = self.roots.clone();
         self.scanning = true;
-        self.task(ui)
-            .spawn(move || Update::Scan(id, catalog::scan(&home(), &roots, &stop)));
+        self.discovery.paused = Arc::default();
+        self.discovery.progress = "正在检查技能位置…".into();
+        self.discovery.before = self.catalog.projects.iter().cloned().collect();
+        let paused = self.discovery.paused.clone();
+        let task = self.task(ui);
+        self.task(ui).spawn(move || {
+            Update::Scan(
+                id,
+                catalog::discover(&home(), &roots, &stop, &paused, &mut |msg, c| {
+                    if task.tx.send(Update::Progress(id, msg, c)).is_ok() {
+                        task.wake.wake()
+                    }
+                }),
+            )
+        });
     }
     fn projects(&mut self, ui: &Ui, p: PathBuf, parent: bool) {
         let Ok(p) = p.canonicalize() else {
@@ -299,11 +316,37 @@ impl Client {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Update::Sample(p, msg) if p == self.extra.path => self.sample = msg,
+                Update::Progress(id, msg, data) if id == self.scan_id => {
+                    self.discovery.progress = msg;
+                    if let Some(data) = data {
+                        self.catalog.merge(data);
+                        self.recount();
+                        self.rebuild();
+                    }
+                }
                 Update::Scan(id, data) if id == self.scan_id => {
                     self.scanning = false;
-                    if self.stop.load(Ordering::Relaxed) {
-                        self.status = "已停止扫描，保留原清单".into();
+                    self.discovery.incomplete = self.stop.load(Ordering::Relaxed);
+                    if self.discovery.incomplete {
+                        self.catalog.merge(data);
+                        self.recount();
+                        self.rebuild();
+                        self.status = "扫描未完成 · 已保留新发现和原清单".into();
                         continue;
+                    }
+                    if self.status.is_empty() || !self.roots.parents.is_empty() {
+                        let old = data
+                            .projects
+                            .iter()
+                            .filter(|p| self.discovery.before.contains(*p))
+                            .count();
+                        self.status = format!(
+                            "新增 {} · 已有 {old} · 候选 {} · 跳过 {} · 异常 {}",
+                            data.projects.len() - old,
+                            data.candidates.len(),
+                            data.skipped,
+                            data.issues.len()
+                        );
                     }
                     let old = self.selected.map(|i| self.catalog.skills[i].path.clone());
                     let file = self.file.clone();

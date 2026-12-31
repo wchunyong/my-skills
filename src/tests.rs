@@ -270,3 +270,42 @@ fn external_source_requires_consent() {
     let c = catalog::scan(&h, &r, &AtomicBool::default());
     assert_eq!(c.skills[0].entries.len(), 2);
 }
+
+#[test]
+fn deep_discovery_pause_cancel_and_exclude() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let work = h.join("work");
+    let project = work.join("p/".repeat(60));
+    fixture(&project, ".agents/skills/demo");
+    fixture(&work, "skip/.claude/skills/demo");
+    fixture(&work, "node_modules/no/.claude/skills/demo");
+    fixture(&work, "templates/skills/candidate");
+    fixture(
+        &work,
+        "templates/skills/candidate/example/.agents/skills/inner",
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&work, work.join("loop")).unwrap();
+    let r = Roots {
+        parents: vec![work.clone(), work.join("skip")],
+        excluded: vec![work.join("skip")],
+        ..Default::default()
+    };
+    let stop = AtomicBool::default();
+    let pause = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| catalog::discover(&h, &r, &stop, &pause, &mut |_, _| {}));
+        thread::sleep(Duration::from_millis(45));
+        assert!(!worker.is_finished());
+        stop.store(true, Ordering::Relaxed);
+        assert!(worker.join().unwrap().projects.is_empty());
+    });
+    let result = catalog::scan(&h, &r, &AtomicBool::default());
+    assert_eq!(result.projects, vec![project]);
+    assert_eq!(
+        result.candidates,
+        vec![work.join("templates/skills/candidate")]
+    );
+    assert!(result.skipped > 0);
+}

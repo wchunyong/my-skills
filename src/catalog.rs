@@ -132,12 +132,16 @@ pub fn destination(i: usize, project: Option<&Path>) -> PathBuf {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Roots {
+    pub excluded: Vec<PathBuf>,
     pub sources: Vec<crate::sources::Source>,
     pub projects: Vec<PathBuf>,
     pub parents: Vec<PathBuf>,
     pub ignored: Vec<PathBuf>,
 }
 impl Roots {
+    pub fn blocks(&self, p: &Path) -> bool {
+        self.excluded.iter().any(|x| p.starts_with(x))
+    }
     fn config() -> PathBuf {
         home().join(".my-skills/roots.json")
     }
@@ -199,7 +203,7 @@ impl Entry {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Skill {
     pub path: PathBuf,
     pub title: String,
@@ -215,8 +219,10 @@ impl Skill {
         self.entries.iter().any(|e| e.linked)
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Catalog {
+    pub candidates: Vec<PathBuf>,
+    pub skipped: usize,
     pub skills: Vec<Skill>,
     pub agents: Vec<usize>,
     pub detected: Vec<usize>,
@@ -224,6 +230,10 @@ pub struct Catalog {
     pub issues: Vec<String>,
 }
 struct Scan<'a> {
+    paused: &'a AtomicBool,
+    progress: &'a mut dyn FnMut(String, Option<Catalog>),
+    last: std::time::Instant,
+    published: (usize, usize),
     data: Catalog,
     index: HashMap<PathBuf, usize>,
     seen: HashSet<PathBuf>,
@@ -270,6 +280,9 @@ impl Scan<'_> {
             Ok(x) => x,
             Err(e) => return self.error(p, e),
         };
+        if self.roots.blocks(&real) {
+            return;
+        }
         let entry = Entry {
             agent: a,
             path: p.to_owned(),
@@ -318,7 +331,10 @@ impl Scan<'_> {
         let mut paths = HashSet::new();
         let mut found = false;
         while let Some(dir) = stack.pop() {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.roots.blocks(&dir) {
+                continue;
+            }
+            if self.cancelled() {
                 break;
             }
             if boundary.is_none()
@@ -347,7 +363,13 @@ impl Scan<'_> {
                 }
             };
             for x in items.flatten() {
+                if self.cancelled() {
+                    break;
+                }
                 let p = x.path();
+                if self.roots.blocks(&p) {
+                    continue;
+                }
                 if x.file_name().to_string_lossy().starts_with('.')
                     || x.file_name() == "node_modules"
                 {
@@ -402,34 +424,51 @@ impl Scan<'_> {
         }
         found || self.data.skills.len() > before
     }
+    fn cancelled(&self) -> bool {
+        while self.paused.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(35))
+        }
+        self.stop.load(Ordering::Relaxed)
+    }
+    fn tick(&mut self, dir: &Path) {
+        if self.last.elapsed().as_millis() < 220 {
+            return;
+        }
+        self.last = std::time::Instant::now();
+        let n = (self.data.skills.len(), self.data.projects.len());
+        let snapshot = (n != self.published).then(|| self.data.clone());
+        self.published = n;
+        (self.progress)(
+            format!(
+                "扫描 {} · 跳过 {} · 异常 {}",
+                brief(dir),
+                self.data.skipped,
+                self.data.issues.len()
+            ),
+            snapshot,
+        );
+    }
     fn walk(&mut self, root: &Path, home: &Path, explicit: bool) {
-        if !root.is_dir() {
-            self.error(root, "目录不可访问");
+        if self.roots.blocks(root) {
+            return;
+        }
+        if root.is_symlink() {
+            self.error(root, "扫描根已变为链接，请重新授权");
             return;
         }
         let mut stack = vec![(root.to_owned(), explicit.then(|| root.to_owned()))];
         while let Some((dir, mut repo)) = stack.pop() {
-            if self.stop.load(Ordering::Relaxed) {
-                break;
+            if self.cancelled() {
+                return;
             }
-            if self.roots.ignored.contains(&dir) || !self.seen.insert(dir.clone()) {
+            if self.roots.blocks(&dir)
+                || self.roots.ignored.contains(&dir)
+                || ((self.roots.parents.contains(&dir) || self.roots.projects.contains(&dir))
+                    && !self.seen.insert(dir.clone()))
+            {
                 continue;
             }
-            if dir.join(".git").exists() || self.roots.projects.contains(&dir) {
-                repo = Some(dir.clone())
-            }
-            let owner = repo.as_ref().unwrap_or(&dir);
-            for custom in &self.roots.sources {
-                if crate::sources::relative_ok(&custom.relative) {
-                    let sub = dir.join(&custom.relative);
-                    if sub.is_dir()
-                        && self.source(&sub, CUSTOM, Some(owner))
-                        && !self.data.projects.contains(owner)
-                    {
-                        self.data.projects.push(owner.clone());
-                    }
-                }
-            }
+            self.tick(&dir);
             let list = match fs::read_dir(&dir) {
                 Ok(l) => l,
                 Err(e) => {
@@ -437,57 +476,149 @@ impl Scan<'_> {
                     continue;
                 }
             };
-            for item in list.flatten() {
-                if self.stop.load(Ordering::Relaxed) {
+            let mut children = Vec::new();
+            let mut inputs = vec![];
+            let mut package = false;
+            if self.roots.projects.contains(&dir) {
+                repo = Some(dir.clone())
+            }
+            for entry in list {
+                if self.cancelled() {
                     return;
                 }
+                let item = match entry {
+                    Ok(i) => i,
+                    Err(e) => {
+                        self.error(&dir, e);
+                        continue;
+                    }
+                };
+                self.tick(&dir);
                 let filename = item.file_name();
                 let n = filename.to_string_lossy();
-                if n.starts_with('.') {
+                if n == ".git" {
+                    repo = Some(dir.clone());
+                    continue;
+                }
+                if n == "SKILL.md" && item.file_type().is_ok_and(|t| t.is_file()) {
+                    package = true;
+                    continue;
+                }
+                if n.starts_with('.') || !self.roots.sources.is_empty() {
                     if dir != home {
-                        for (i, a) in AGENTS.iter().enumerate() {
+                        for (i, a) in AGENTS[..=SHARED].iter().enumerate() {
                             if a.local.split('/').next() == Some(n.as_ref()) {
-                                let src = dir.join(a.local);
-                                if (src.is_dir() || src.is_symlink())
-                                    && self.source(&src, i, Some(owner))
-                                    && !self.data.projects.contains(owner)
-                                {
-                                    self.data.projects.push(owner.clone())
-                                }
+                                inputs.push((i, dir.join(a.local)))
+                            }
+                        }
+                        for custom in &self.roots.sources {
+                            if custom.relative.split('/').next() == Some(n.as_ref())
+                                && crate::sources::relative_ok(&custom.relative)
+                            {
+                                inputs.push((CUSTOM, dir.join(&custom.relative)))
                             }
                         }
                     }
+                    if n.starts_with('.') && !matches!(&*n, ".worktrees" | ".worktree") {
+                        self.data.skipped += 1;
+                        continue;
+                    }
+                }
+                let ty = match item.file_type() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.error(&item.path(), e);
+                        continue;
+                    }
+                };
+                if !ty.is_dir() {
+                    self.data.skipped += usize::from(ty.is_symlink());
                     continue;
                 }
                 if matches!(
-                    n.as_ref(),
+                    &*n,
                     "node_modules"
                         | "target"
-                        | "Library"
                         | "vendor"
                         | "dist"
                         | "build"
                         | "__pycache__"
+                        | "venv"
+                        | "DerivedData"
+                        | "Pods"
+                        | "Library"
                         | "Applications"
                         | "System"
                         | "proc"
                         | "sys"
                         | "Volumes"
                         | "private"
-                ) {
+                ) || n.ends_with(".app")
+                    || (dir.parent().is_none()
+                        && matches!(
+                            &*n,
+                            "dev"
+                                | "usr"
+                                | "bin"
+                                | "sbin"
+                                | "run"
+                                | "var"
+                                | "boot"
+                                | "etc"
+                                | "opt"
+                                | "net"
+                                | "Network"
+                                | "mnt"
+                                | "media"
+                        ))
+                {
+                    self.data.skipped += 1;
                     continue;
                 }
-                if dir.parent().is_none() && n == "dev" {
+                children.push(item.path());
+            }
+            if package {
+                if !self.index.contains_key(&dir)
+                    && !self.roots.sources.iter().any(|s| dir.starts_with(&s.path))
+                {
+                    self.data.candidates.push(dir)
+                }
+                continue;
+            }
+            let owner = repo.as_deref().unwrap_or(&dir);
+            for (i, src) in inputs {
+                if self.roots.blocks(&src) {
                     continue;
                 }
-                if item.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push((item.path(), repo.clone()))
+                match src.try_exists() {
+                    Ok(false) if !src.is_symlink() => continue,
+                    Err(e) => {
+                        self.error(&src, e);
+                        continue;
+                    }
+                    _ => (),
+                }
+                if self.source(&src, i, Some(owner))
+                    && !self.data.projects.iter().any(|p| p == owner)
+                {
+                    self.data.projects.push(owner.into())
                 }
             }
+            stack.extend(children.into_iter().map(|p| (p, repo.clone())));
         }
     }
 }
+#[cfg(test)]
 pub fn scan(home: &Path, roots: &Roots, stop: &AtomicBool) -> Catalog {
+    discover(home, roots, stop, &AtomicBool::default(), &mut |_, _| {})
+}
+pub fn discover(
+    home: &Path,
+    roots: &Roots,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    progress: &mut dyn FnMut(String, Option<Catalog>),
+) -> Catalog {
     let base = home.canonicalize().unwrap_or_else(|_| home.into());
     let mut global: Vec<_> = AGENTS[..=SHARED]
         .iter()
@@ -507,6 +638,10 @@ pub fn scan(home: &Path, roots: &Roots, stop: &AtomicBool) -> Catalog {
     #[cfg(target_os = "macos")]
     global.push(PathBuf::from("/private/etc/codex/skills"));
     let mut s = Scan {
+        paused,
+        progress,
+        last: std::time::Instant::now(),
+        published: (0, 0),
         global,
         data: Catalog::default(),
         index: HashMap::new(),
@@ -601,18 +736,59 @@ pub fn scan(home: &Path, roots: &Roots, stop: &AtomicBool) -> Catalog {
         }
     }
     for p in &roots.projects {
+        if roots.blocks(p) || roots.ignored.contains(p) {
+            continue;
+        }
         if !s.data.projects.contains(p) {
             s.data.projects.push(p.clone())
         }
         s.walk(p, home, true)
     }
-    for p in &roots.parents {
+    let mut parents = roots.parents.clone();
+    parents.sort();
+    for p in &parents {
         s.walk(p, home, false)
     }
     s.data
         .skills
         .sort_by_cached_key(|s| (s.title.to_lowercase(), s.path.clone()));
+    s.data.candidates.sort();
     s.data.projects.sort();
     s.data.issues.sort();
     s.data
+}
+impl Catalog {
+    pub fn merge(&mut self, other: Self) {
+        let mut index: HashMap<_, _> = self
+            .skills
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.path.clone(), i))
+            .collect();
+        for s in other.skills {
+            if let Some(i) = index.get(&s.path) {
+                let old = &mut self.skills[*i];
+                for e in s.entries {
+                    if !old.entries.iter().any(|a| a.path == e.path) {
+                        old.search
+                            .push_str(&format!(" {}", brief(&e.path).to_lowercase()));
+                        old.entries.push(e)
+                    }
+                }
+            } else {
+                index.insert(s.path.clone(), self.skills.len());
+                self.skills.push(s)
+            }
+        }
+        for p in other.projects {
+            if !self.projects.contains(&p) {
+                self.projects.push(p)
+            }
+        }
+        self.agents = other.agents;
+        self.detected = other.detected;
+        self.candidates = other.candidates;
+        self.issues = other.issues;
+        self.skipped = other.skipped;
+    }
 }
