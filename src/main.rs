@@ -158,6 +158,7 @@ impl Client {
         }
     }
     fn rescan(&mut self, ui: &Ui) {
+        self.roots.incomplete = false;
         self.scan_roots(ui, self.roots.clone())
     }
     fn scan_roots(&mut self, ui: &Ui, roots: Roots) {
@@ -217,9 +218,16 @@ impl Client {
             self.rebuild();
             "项目已添加".into()
         };
-        self.persist(ui);
+        self.extend(ui);
+    }
+    fn extend(&mut self, ui: &Ui) {
+        if let Err(e) = self.roots.save() {
+            self.status = e.to_string()
+        }
+        self.rescan(ui)
     }
     fn persist(&mut self, ui: &Ui) {
+        self.batch.cancel.store(true, Ordering::Relaxed);
         self.clear();
         self.catalog = Catalog::default();
         self.recount();
@@ -414,15 +422,24 @@ impl Client {
                 }
                 Update::Scan(id, mut data) if id == self.scan_id => {
                     self.scanning = false;
-                    self.discovery.incomplete = self.stop.load(Ordering::Relaxed);
-                    if self.discovery.incomplete {
+                    let cancelled = self.stop.load(Ordering::Relaxed);
+                    self.discovery.incomplete = cancelled || self.roots.incomplete;
+                    if cancelled {
                         self.catalog.merge(data);
                         self.recount();
                         self.rebuild();
+                        self.roots.incomplete = true;
+                        self.roots.remember(&self.catalog);
+                        if !cfg!(test) {
+                            let _ = self.roots.save();
+                            let _ = refresh::save(&self.roots, &self.catalog);
+                        }
                         self.status = "扫描未完成 · 已保留新发现和原清单".into();
                         continue;
                     }
-                    if self.status.is_empty() || !self.roots.parents.is_empty() {
+                    if self.discovery.incomplete {
+                        self.status = "扫描未完成，请点击左上角刷新重新发现".into()
+                    } else if self.status.is_empty() || !self.roots.parents.is_empty() {
                         let old = data
                             .projects
                             .iter()
@@ -439,7 +456,9 @@ impl Client {
                     data.retain_offline(&self.catalog, &self.roots);
                     let known = self.roots.known.clone();
                     self.roots.remember(&data);
-                    if known != self.roots.known
+                    if !cfg!(test)
+                        && (known != self.roots.known
+                            || Roots::load().incomplete != self.roots.incomplete)
                         && let Err(e) = self.roots.save()
                     {
                         self.status = e.to_string()
@@ -453,6 +472,9 @@ impl Client {
                     let open = self.expanded.clone();
                     let raw = self.raw;
                     self.clear();
+                    self.batch.anchor = None;
+                    let paths = data.skills.iter().map(|s| &s.path).collect::<HashSet<_>>();
+                    self.batch.marked.retain(|p| paths.contains(p));
                     self.catalog = data;
                     self.recount();
                     if let Scope::Project(p) = &self.scope

@@ -266,6 +266,7 @@ fn external_source_requires_consent() {
     let c = catalog::scan(&h, &r, &AtomicBool::default());
     assert!(c.skills.is_empty());
     assert!(c.issues.iter().any(|e| e.contains("未授权")));
+    assert_eq!(c.pending.get(&h.join("external")), Some(&1));
     r.sources.push(sources::Source {
         path: h.join("external"),
         ..Default::default()

@@ -151,7 +151,8 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 let hash = stamp.as_ref().map_err(|e| io::Error::other(e.clone()))?;
                 let physical = resolve(&t.base, &t.folder)?;
                 let dst = physical.join(src.file_name().ok_or(io::Error::other("无效来源"))?);
-                if roots.blocks(&c.dst)
+                if sources::managed(&dst)
+                    || roots.blocks(&c.dst)
                     || roots.blocks(&dst)
                     || roots.blocks(src)
                     || physical.starts_with(src)
@@ -160,7 +161,7 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                     return Err(io::Error::other("排除范围或源与目标相互包含"));
                 }
                 if t.agent != catalog::CUSTOM
-                    && !AGENTS[..=SHARED].iter().any(|a| {
+                    && !AGENTS[..=6].iter().chain([&AGENTS[SHARED]]).any(|a| {
                         !a.local.is_empty()
                             && (physical.ends_with(a.local) || physical.ends_with(a.global))
                     })

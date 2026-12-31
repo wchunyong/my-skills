@@ -13,7 +13,7 @@ pub fn accepts(i: usize, a: usize) -> bool {
     i == a || (a == SHARED && AGENTS[i].shared) || (i == 2 && a == 1)
 }
 impl Filter {
-    fn entry(&self, e: &Entry, scope: &Scope) -> bool {
+    fn entry(&self, e: &Entry, scope: &Scope, boundary: bool) -> bool {
         if !self.agent.is_none_or(|i| accepts(i, e.agent)) {
             return false;
         }
@@ -38,9 +38,9 @@ impl Filter {
                     cwd.starts_with(d)
                         && (e.project.as_ref() == Some(p)
                             || self.agent == Some(2)
-                            || e.project.as_ref().is_some_and(|parent| {
-                                p.starts_with(parent) && !p.join(".git").exists()
-                            }))
+                            || e.project
+                                .as_ref()
+                                .is_some_and(|parent| p.starts_with(parent) && !boundary))
                 });
         }
         e.matches(scope)
@@ -65,7 +65,13 @@ impl Filter {
             let Some(e) = s
                 .entries
                 .iter()
-                .filter(|e| all.entry(e, scope))
+                .filter(|e| {
+                    all.entry(
+                        e,
+                        scope,
+                        matches!(scope,Scope::Project(p) if data.boundaries.contains(p)),
+                    )
+                })
                 .max_by_key(|e| self.priority(e))
             else {
                 continue;
@@ -129,9 +135,9 @@ impl Filter {
         *scope != Scope::Issues
             && (self.kind != 3 || dup)
             && (!self.effective
-                || self.state == 0
+                || self.state == 0 && states.contains_key(&i)
                 || states.get(&i).is_some_and(|x| x.0 == self.state))
-            && s.entries.iter().any(|e| self.entry(e, scope))
+            && s.entries.iter().any(|e| self.entry(e, scope, false))
     }
 }
 impl Client {
