@@ -231,6 +231,8 @@ impl Skill {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default)]
+    pub broken: Vec<Entry>,
     pub offline: HashSet<PathBuf>,
     pub candidates: Vec<PathBuf>,
     pub skipped: usize,
@@ -394,8 +396,18 @@ impl Scan<'_> {
                     continue;
                 }
                 if p.is_symlink() && !p.is_dir() {
-                    if !p.is_file() {
-                        self.error(&p, "链接不可用")
+                    if let Err(e) = p.canonicalize() {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            self.data.broken.push(Entry {
+                                path: p.clone(),
+                                agent: a,
+                                project: project.map(Path::to_owned),
+                                linked: true,
+                            });
+                            self.error(&p, "链接目标不存在")
+                        } else {
+                            self.error(&p, e)
+                        }
                     }
                     continue;
                 }

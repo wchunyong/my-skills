@@ -89,6 +89,9 @@ pub fn check_undo(r: &Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
 pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
     check_undo(r, roots, data)?;
     let c = &r.item;
+    if matches!(c.mode, batch::Mode::Remove | batch::Mode::Unlink) {
+        return removal::restore(log, r, roots);
+    }
     if c.mode == batch::Mode::Link {
         return links::undo_link(log, r);
     }

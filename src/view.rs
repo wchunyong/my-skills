@@ -155,6 +155,7 @@ impl Client {
         }
         self.history_ui(ui);
         self.conflict_ui(ui);
+        self.remove_ui(ui);
         self.distribute(ui);
         self.compare_ui(ui);
         self.filters(ui);
@@ -394,6 +395,17 @@ impl Client {
             if self.scope == Scope::Issues {
                 ui.scroll().fill().children(|ui| {
                     ui.column().w_fill().px(16).gap(15).children(|ui| {
+                        if ui.button("重新检查").outline().clicked() {
+                            self.rescan(ui)
+                        }
+                        for e in self.catalog.broken.clone() {
+                            ui.text(brief(&e.path)).w_fill().selectable();
+                            if removal::allowed(&e, 1, &Scope::All, &self.roots)
+                                && ui.button("解除失效链接…").small().clicked()
+                            {
+                                self.request_removal(ui, e)
+                            }
+                        }
                         for s in &self.catalog.issues {
                             ui.text(s).w_fill().selectable().line_height(21);
                         }
@@ -768,6 +780,7 @@ impl Client {
         });
     }
     fn dialogs(&mut self, ui: &mut Ui) {
+        let mut remove = None;
         ui.dialog("sources")
             .title("技能来源与引用")
             .w(510)
@@ -783,44 +796,75 @@ impl Client {
                     .w_fill();
                     label(ui, "真实目录");
                     ui.text(brief(&s.path)).w_fill().selectable();
-                    for entry in &s.entries {
-                        ui.separator();
-                        ui.text(format!(
-                            "{}  ·  {}",
-                            AGENTS[entry.agent].name,
-                            if entry.linked {
-                                "链接"
-                            } else {
-                                "本地目录"
-                            }
-                        ))
-                        .font_semibold();
-                        ui.text(brief(&entry.path)).w_fill().muted().selectable();
-                        let readers = AGENTS[..SHARED]
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| availability::accepts(*i, entry.agent))
-                            .map(|(_, a)| a.name)
-                            .collect::<Vec<_>>();
-                        if !readers.is_empty() {
-                            ui.text(format!("可能读取 · {}", readers.join("、")))
-                                .muted()
-                                .w_fill();
-                        }
-                        if entry.agent == catalog::CUSTOM {
-                            for source in &self.roots.sources {
-                                if entry.path.starts_with(&source.path) {
-                                    ui.text(&source.label).w_fill();
+                    ui.scroll().w_fill().h(230).children(|ui| {
+                        ui.column().w_fill().gap(5).children(|ui| {
+                            for entry in &s.entries {
+                                ui.separator();
+                                ui.text(format!(
+                                    "{}  ·  {}",
+                                    AGENTS[entry.agent].name,
+                                    if entry.linked {
+                                        "链接"
+                                    } else {
+                                        "本地目录"
+                                    }
+                                ))
+                                .font_semibold();
+                                ui.text(brief(&entry.path)).w_fill().muted().selectable();
+                                if removal::allowed(
+                                    entry,
+                                    s.entries.len(),
+                                    &self.scope,
+                                    &self.roots,
+                                ) {
+                                    if ui
+                                        .button(if entry.linked {
+                                            "解除此链接…"
+                                        } else {
+                                            "移除实际内容…"
+                                        })
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        remove = Some(entry.clone());
+                                        ui.close_dialog("sources")
+                                    }
+                                } else {
+                                    ui.text("继承、共享、托管或非当前范围入口，不能单独移除")
+                                        .muted()
+                                        .w_fill();
+                                }
+                                let readers = AGENTS[..SHARED]
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| availability::accepts(*i, entry.agent))
+                                    .map(|(_, a)| a.name)
+                                    .collect::<Vec<_>>();
+                                if !readers.is_empty() {
+                                    ui.text(format!("可能读取 · {}", readers.join("、")))
+                                        .muted()
+                                        .w_fill();
+                                }
+                                if entry.agent == catalog::CUSTOM {
+                                    for source in &self.roots.sources {
+                                        if entry.path.starts_with(&source.path) {
+                                            ui.text(&source.label).w_fill();
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
+                        });
+                    });
                     if ui.button("复制真实路径").outline().clicked() {
                         ui.copy_text(s.path.display());
                         ui.close_dialog("sources")
                     }
                 }
             });
+        if let Some(entry) = remove {
+            self.request_removal(ui, entry)
+        }
         ui.dialog("roots")
             .title("管理扫描范围")
             .w(520)

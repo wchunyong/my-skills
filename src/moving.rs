@@ -167,7 +167,7 @@ pub fn recheck(items: &mut [Change], roots: Roots, prior: &Catalog) {
     }
     for c in items
         .iter_mut()
-        .filter(|c| c.ready && c.mode == batch::Mode::Move)
+        .filter(|c| c.ready && matches!(c.mode, batch::Mode::Move | batch::Mode::Remove))
     {
         if !live.skills.iter().any(|s| {
             s.path == c.src

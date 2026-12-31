@@ -11,6 +11,7 @@ mod package;
 mod projects;
 mod reader;
 mod refresh;
+mod removal;
 mod sources;
 mod transfer;
 mod view;
@@ -29,6 +30,7 @@ use std::{
 };
 
 enum Update {
+    Removal(u64, Result<batch::Change, String>),
     Conflict(u64, usize, Option<String>, String),
     History(Vec<batch::Record>),
     Undone(String),
@@ -64,6 +66,7 @@ enum Row {
 }
 use batch::CopyPlan;
 struct Client {
+    removal: Option<Result<batch::Change, String>>,
     conflict: conflict::Conflict,
     history: history::History,
     batch: distribute::Batch,
@@ -112,6 +115,7 @@ impl Client {
             history: Default::default(),
             batch: Default::default(),
             conflict: Default::default(),
+            removal: None,
             diff: Default::default(),
             watch: Default::default(),
             projects_ui: Default::default(),
@@ -225,6 +229,7 @@ impl Client {
             generation,
             ..Default::default()
         };
+        self.removal = None;
         self.plan = None;
         refresh::forget_cache();
         self.roots.known.retain(|p| !self.roots.ignored.contains(p));
@@ -388,6 +393,7 @@ impl Client {
                     self.conflict.diff = diff;
                     self.conflict.previous = version
                 }
+                Update::Removal(id, c) if id == self.batch.generation => self.removal = Some(c),
                 Update::Diff(id, text) if id == self.diff.generation => self.diff.output = text,
                 Update::Watch(id, path, stamp) if id == self.scan_id => {
                     self.watch.busy = false;

@@ -223,7 +223,13 @@ impl Client {
                                 ui.text(format!("{} · {}", r.state, brief(&r.item.dst)))
                                     .w_fill()
                                     .selectable();
-                                if r.state == "成功" && ui.button("定位").small().clicked() {
+                                if r.state == "成功"
+                                    && !matches!(
+                                        r.item.mode,
+                                        batch::Mode::Unlink | batch::Mode::Remove
+                                    )
+                                    && ui.button("定位").small().clicked()
+                                {
                                     view::locate(&r.item.dst)
                                 }
                             });
@@ -231,11 +237,12 @@ impl Client {
                     });
                 });
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if self
-                        .batch
-                        .results
-                        .iter()
-                        .any(|r| r.state.starts_with("失败"))
+                    if self.plan.is_some()
+                        && self
+                            .batch
+                            .results
+                            .iter()
+                            .any(|r| r.state.starts_with("失败"))
                         && ui.button("重新检查").outline().clicked()
                     {
                         ui.close_dialog("results");
