@@ -416,3 +416,28 @@ fn effective_scope_and_precedence() {
         )
     }
 }
+#[test]
+fn scripts_are_part_of_the_package() {
+    let t = tempdir().unwrap();
+    let h = t.path();
+    fixture(h, "one");
+    fixture(h, "two");
+    let (a, b) = (h.join("one"), h.join("two"));
+    assert_eq!(
+        package::revision(&a).unwrap(),
+        package::revision(&b).unwrap()
+    );
+    fs::write(b.join("scripts/run.py"), "print('changed')").unwrap();
+    let diff = package::compare(&a, &b).unwrap();
+    assert!(diff.contains("scripts/run.py") && diff.contains("changed"));
+    assert_ne!(
+        package::revision(&a).unwrap(),
+        package::revision(&b).unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(b.join("scripts/run.py"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(package::compare(&a, &b).unwrap().contains("权限变化"));
+    }
+}
