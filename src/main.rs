@@ -1,5 +1,6 @@
 mod catalog;
 mod discovery;
+mod projects;
 mod reader;
 mod sources;
 mod transfer;
@@ -52,6 +53,7 @@ struct CopyPlan {
     agent: usize,
 }
 struct Client {
+    projects_ui: projects::ProjectDialog,
     discovery: discovery::Discovery,
     sample: String,
     extra: sources::Source,
@@ -87,6 +89,7 @@ impl Client {
     fn new(roots: Roots) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            projects_ui: Default::default(),
             discovery: Default::default(),
             sample: String::new(),
             extra: Default::default(),
@@ -154,7 +157,10 @@ impl Client {
             self.status = "目录不可访问".into();
             return;
         };
-        if !p.is_dir() || (!parent && p == home()) {
+        if !p.is_dir()
+            || self.roots.blocks(&p)
+            || (!parent && (p == home() || p.parent().is_none()))
+        {
             self.status = "请选择独立的项目文件夹".into();
             return;
         }
@@ -324,7 +330,7 @@ impl Client {
                         self.rebuild();
                     }
                 }
-                Update::Scan(id, data) if id == self.scan_id => {
+                Update::Scan(id, mut data) if id == self.scan_id => {
                     self.scanning = false;
                     self.discovery.incomplete = self.stop.load(Ordering::Relaxed);
                     if self.discovery.incomplete {
@@ -347,6 +353,14 @@ impl Client {
                             data.skipped,
                             data.issues.len()
                         );
+                    }
+                    data.retain_offline(&self.catalog, &self.roots);
+                    let known = self.roots.known.clone();
+                    self.roots.remember(&data);
+                    if known != self.roots.known
+                        && let Err(e) = self.roots.save()
+                    {
+                        self.status = e.to_string()
                     }
                     let old = self.selected.map(|i| self.catalog.skills[i].path.clone());
                     let file = self.file.clone();

@@ -22,7 +22,7 @@ fn action(ui: &mut Ui, icon: I, label: &str) -> bool {
 fn label(ui: &mut Ui, text: &str) {
     ui.text(text).text_size(12).font_semibold().muted();
 }
-fn locate(p: &Path) {
+pub(crate) fn locate(p: &Path) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg("-R").arg(p).spawn();
     #[cfg(target_os = "windows")]
@@ -145,6 +145,7 @@ impl Client {
                 });
             });
         }
+        self.project_ui(ui);
         self.discovery_ui(ui);
         self.sources_ui(ui);
         self.dialogs(ui)
@@ -186,6 +187,21 @@ impl Client {
                             )
                         }
                     });
+                    if (!self.catalog.candidates.is_empty()
+                        || !self.roots.ignored.is_empty()
+                        || !self.roots.associated.is_empty())
+                        && ui
+                            .button(format!(
+                                "待确认 {} · 忽略与关联",
+                                self.catalog.candidates.len()
+                            ))
+                            .ghost()
+                            .small()
+                            .w_fill()
+                            .clicked()
+                    {
+                        ui.open_dialog("candidates")
+                    }
                     if self.catalog.projects.is_empty() {
                         ui.column().w_fill().px(10).py(4).children(|ui| {
                             ui.text("选择项目，或扫描包含多个项目的文件夹。")
@@ -243,7 +259,21 @@ impl Client {
                     ui.icon(icon)
                         .size(16)
                         .text_color(if selected { t.accent } else { tint });
-                    ui.text(s.label())
+                    let mut caption = s.label();
+                    if let Scope::Project(p) = &s {
+                        if self
+                            .catalog
+                            .projects
+                            .iter()
+                            .any(|q| p != q && q.file_name() == p.file_name())
+                        {
+                            caption = brief(p)
+                        }
+                        if self.catalog.offline.contains(p) {
+                            caption = format!("离线 · {caption}")
+                        }
+                    }
+                    ui.text(caption)
                         .w_fill()
                         .truncate()
                         .text_color(if selected { t.accent } else { t.foreground });
@@ -272,6 +302,7 @@ impl Client {
                 ui.tooltip(&r, info);
             }
             if !self.copying
+                && !matches!(&s,Scope::Project(p) if self.catalog.offline.contains(p))
                 && matches!(
                     s,
                     Scope::Global | Scope::Project(_) | Scope::Agent(0..=6) | Scope::Agent(SHARED)
@@ -302,6 +333,11 @@ impl Client {
                     .font_semibold()
                     .truncate()
                     .w_fill();
+                if matches!(self.scope, Scope::Project(_))
+                    && action(ui, I::Folder, "项目归属与重新关联")
+                {
+                    ui.open_dialog("project")
+                }
                 if matches!(self.scope, Scope::Project(_))
                     && action(ui, I::MinusCircle, "从列表移出项目")
                 {

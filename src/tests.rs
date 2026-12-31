@@ -309,3 +309,41 @@ fn deep_discovery_pause_cancel_and_exclude() {
     );
     assert!(result.skipped > 0);
 }
+#[test]
+fn project_lifecycle_and_stale_entries() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let work = h.join("work");
+    for p in ["shop", "shop/nested", "other/shop"] {
+        let root = work.join(p);
+        fixture(&root, "api/.agents/skills/review");
+        fs::write(root.join(".git"), "gitdir: stub").unwrap();
+    }
+    fixture(&work, "templates/skills/library");
+    let mut roots = Roots {
+        parents: vec![work.clone()],
+        ..Default::default()
+    };
+    let run = |r: &Roots| catalog::scan(&h, r, &AtomicBool::default());
+    let old = run(&roots);
+    assert_eq!(old.projects.len(), 3);
+    let shop = work.join("shop");
+    assert_eq!(old.locations(&shop).len(), 2);
+    roots.remember(&old);
+    roots
+        .associated
+        .insert(old.candidates[0].clone(), Some(shop.clone()));
+    fs::rename(work.join("other"), work.join("moved")).unwrap();
+    fs::remove_dir_all(shop.join("api")).unwrap();
+    let mut current = run(&roots);
+    current.retain_offline(&old, &roots);
+    assert!(current.offline.contains(&work.join("other/shop")));
+    assert!(current.projects.contains(&shop));
+    assert!(current.candidates.is_empty());
+    assert_eq!(current.skills.len(), 4);
+    roots.ignored.push(shop.clone());
+    assert!(!run(&roots).projects.contains(&shop));
+    roots.ignored.clear();
+    roots.projects.push(shop.clone());
+    assert!(run(&roots).projects.contains(&shop));
+}
