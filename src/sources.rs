@@ -73,6 +73,10 @@ impl Client {
                     .w_fill();
                 ui.checkbox(&mut self.extra.writable, "允许向此个人目录复制新技能");
                 let valid = !self.extra.label.trim().is_empty()
+                    && !self.roots.blocks(&self.extra.path)
+                    && self.extra.path.parent().is_some()
+                    && !self.extra.path.starts_with(home().join(".my-skills"))
+                    && (!self.extra.writable || !managed(&self.extra.path))
                     && (self.extra.relative.is_empty() || relative_ok(&self.extra.relative))
                     && self.extra.path.is_dir()
                     && self.extra.path != home()
@@ -114,4 +118,21 @@ impl Client {
             });
         }
     }
+}
+
+pub fn managed(p: &Path) -> bool {
+    [
+        ".codex/skills/.system",
+        ".codex/plugins",
+        ".claude/plugins",
+        ".my-skills",
+        ".skills-manager",
+        ".workbuddy",
+        ".workbuddy-ai",
+        ".openclaw",
+    ]
+    .iter()
+    .any(|r| p.starts_with(home().join(r)))
+        || p.starts_with("/etc/codex")
+        || p.starts_with("/private/etc/codex")
 }

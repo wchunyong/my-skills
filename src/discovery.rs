@@ -121,7 +121,7 @@ impl Client {
                     for (p,on) in &self.discovery.volumes{
                         if *on&&!self.roots.parents.contains(p){self.roots.parents.push(p.clone());}
                     }
-                    self.roots.parents.sort(); self.persist(ui);ui.close_dialog("discover")
+                    self.roots.parents.sort(); self.extend(ui);ui.close_dialog("discover")
                 }
             });
         });

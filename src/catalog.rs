@@ -140,6 +140,7 @@ pub struct Roots {
     pub locations: HashMap<PathBuf, Vec<PathBuf>>,
     #[serde(skip)]
     pub candidates: Vec<PathBuf>,
+    pub incomplete: bool,
     pub known: Vec<PathBuf>,
     pub associated: std::collections::BTreeMap<PathBuf, Option<PathBuf>>,
     pub excluded: Vec<PathBuf>,
@@ -231,6 +232,10 @@ impl Skill {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default)]
+    pub pending: std::collections::BTreeMap<PathBuf, usize>,
+    #[serde(default)]
+    pub boundaries: HashSet<PathBuf>,
     #[serde(default)]
     pub broken: Vec<Entry>,
     pub offline: HashSet<PathBuf>,
@@ -356,6 +361,9 @@ impl Scan<'_> {
             }
             if self.cancelled() {
                 break;
+            }
+            if dir.canonicalize().is_ok_and(|p| self.roots.blocks(&p)) {
+                continue;
             }
             if boundary.is_none()
                 && dir
@@ -483,7 +491,9 @@ impl Scan<'_> {
         if self.roots.blocks(root) {
             return;
         }
-        if root.is_symlink() {
+        if root.is_symlink()
+            || (home == self::home() && root.canonicalize().is_ok_and(|p| p != root))
+        {
             self.error(root, "扫描根已变为链接，请重新授权");
             return;
         }
@@ -528,6 +538,7 @@ impl Scan<'_> {
                 let filename = item.file_name();
                 let n = filename.to_string_lossy();
                 if n == ".git" {
+                    self.data.boundaries.insert(dir.clone());
                     repo = Some(dir.clone());
                     continue;
                 }
@@ -828,6 +839,9 @@ pub fn discover(
         if !roots.permits(p) {
             continue;
         }
+        if p.join(".git").exists() {
+            s.data.boundaries.insert(p.clone());
+        }
         if crate::projects::offline(p) {
             s.data.offline.insert(p.clone());
             s.error(p, "离线、无权限或真实位置变化");
@@ -857,7 +871,16 @@ pub fn discover(
                 s.data.projects.push(owner)
             }
         } else {
-            s.error(&path, "链接指向未授权位置，请添加来源")
+            if let Ok(real) = path.canonicalize()
+                && let Some(dir) = real.parent()
+                && !roots.blocks(dir)
+                && dir != base
+                && dir.parent().is_some()
+                && !roots.sources.iter().any(|x| x.path == dir)
+            {
+                *s.data.pending.entry(dir.into()).or_default() += 1;
+            }
+            s.error(&path, "链接目标未授权或无法识别，请核对来源")
         }
     }
     s.data
@@ -898,6 +921,8 @@ impl Catalog {
             }
         }
         self.agents = other.agents;
+        self.pending.extend(other.pending);
+        self.boundaries.extend(other.boundaries);
         self.detected = other.detected;
         self.candidates = other.candidates;
         self.issues = other.issues;

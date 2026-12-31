@@ -171,7 +171,8 @@ impl Client {
                 ui.icon(I::Layers).size(23).text_color(t.accent);
                 ui.text("My Skills").font_bold().text_size(17);
                 ui.spacer();
-                if action(ui, I::Refresh, "刷新清单  ⌘R") {
+                if action(ui, I::Refresh, "重新发现全部已授权范围 · ⌘R 可刷新当前项目")
+                {
                     self.rescan(ui)
                 }
             });
@@ -251,7 +252,14 @@ impl Client {
                 {
                     ui.open_dialog("history")
                 }
-                if ui.button("管理扫描范围").ghost().small().w_fill().clicked() {
+                if ui
+                    .button("管理扫描范围")
+                    .disabled(self.copying)
+                    .ghost()
+                    .small()
+                    .w_fill()
+                    .clicked()
+                {
                     ui.open_dialog("roots")
                 }
             });
@@ -397,6 +405,33 @@ impl Client {
                     ui.column().w_fill().px(16).gap(15).children(|ui| {
                         if ui.button("重新检查").outline().clicked() {
                             self.rescan(ui)
+                        }
+                        if !self.catalog.pending.is_empty() {
+                            ui.text("外部链接 · 授权前不会读取包内容。可逐个核对来源。")
+                                .w_fill()
+                                .muted();
+                            for (dir, n) in &self.catalog.pending {
+                                ui.text(brief(dir)).w_fill().selectable();
+                                if ui
+                                    .button(format!("核对来源 · {n} 条链接"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.extra = sources::Source {
+                                        label: format!(
+                                            "{}/{}",
+                                            dir.parent().map(name).unwrap_or_default(),
+                                            name(dir)
+                                        ),
+                                        path: dir.clone(),
+                                        ..Default::default()
+                                    };
+                                    self.sample =
+                                        "保存后将读取此目录下所有标准包。默认只读。".into();
+                                    ui.open_dialog("extra");
+                                }
+                            }
                         }
                         for e in self.catalog.broken.clone() {
                             ui.text(brief(&e.path)).w_fill().selectable();
@@ -873,10 +908,12 @@ impl Client {
                     ui.column().gap(8).w_fill().children(|ui| {
                         self.exclusions_ui(ui);
                         self.manage_sources(ui);
-                        ui.text("移出后停止扫描该目录，已单独添加的项目将保留。")
+                        ui.text("移出授权后，重叠范围与明确添加的项目仍可访问。历史和恢复副本保留 30 天，可在操作记录清理。")
                             .w_fill()
                             .muted();
                         for p in self.roots.parents.clone() {
+                            let overlap=self.roots.projects.iter().chain(&self.roots.parents).filter(|q|*q!=&p&&(q.starts_with(&p)||p.starts_with(q))).map(|q|brief(q)).collect::<Vec<_>>();
+                            if !overlap.is_empty(){ui.text(format!("重叠授权 · {}",overlap.join("、"))).muted().w_fill();}
                             ui.row().w_fill().gap(8).children(|ui| {
                                 ui.text(brief(&p)).w_fill().truncate_middle();
                                 if ui.button("复扫").small().clicked() {
