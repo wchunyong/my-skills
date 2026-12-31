@@ -55,9 +55,6 @@ impl Client {
         if let Some([p]) = ui.file_dialog_result("project") {
             self.projects(ui, p.clone(), false)
         }
-        if let Some([p]) = ui.file_dialog_result("parent") {
-            self.projects(ui, p.clone(), true)
-        }
         if ui.shortcut_pressed(Shortcut::command('r')) {
             self.rescan(ui)
         }
@@ -96,14 +93,24 @@ impl Client {
                 .muted()
                 .text_size(12);
                 if self.scanning {
-                    ui.text("正在扫描…").text_size(12);
+                    let paused = self.discovery.paused.load(Ordering::Relaxed);
+                    if ui
+                        .button(if paused { "继续" } else { "暂停" })
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        self.discovery.paused.store(!paused, Ordering::Relaxed)
+                    }
                     if ui.button("停止").small().ghost().clicked() {
                         self.stop.store(true, Ordering::Relaxed)
                     }
                 } else if self.copying {
                     ui.text("正在复制…");
                 }
-                let note = if !self.status.is_empty() {
+                let note = if self.scanning {
+                    self.discovery.progress.clone()
+                } else if !self.status.is_empty() {
                     self.status.clone()
                 } else {
                     brief(&self.file)
@@ -138,6 +145,7 @@ impl Client {
                 });
             });
         }
+        self.discovery_ui(ui);
         self.sources_ui(ui);
         self.dialogs(ui)
     }
@@ -200,10 +208,8 @@ impl Client {
                     .outline()
                     .clicked()
                 {
-                    ui.show_file_dialog(
-                        "parent",
-                        FileDialog::open_folder().title("选择要递归扫描的父目录"),
-                    )
+                    self.discovery.volumes.clear();
+                    ui.open_dialog("discover")
                 }
                 if ui.button("管理扫描范围").ghost().small().w_fill().clicked() {
                     ui.open_dialog("roots")
@@ -684,6 +690,7 @@ impl Client {
             .title("管理扫描范围")
             .w(520)
             .children(|ui| {
+                self.exclusions_ui(ui);
                 self.manage_sources(ui);
                 ui.text("移出后停止扫描该目录，已单独添加的项目将保留。")
                     .w_fill()
