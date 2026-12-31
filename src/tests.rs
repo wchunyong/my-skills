@@ -680,3 +680,40 @@ fn save_as_and_replace_undo() {
     }
     assert_eq!(fs::read_to_string(script).unwrap(), "different");
 }
+#[cfg(unix)]
+#[test]
+fn removal_distinguishes_links_and_actual_directories() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let project = h.join("project");
+    fixture(&project, ".agents/skills/demo");
+    let src = project.join(".agents/skills/demo");
+    let broken = project.join(".agents/skills/broken");
+    std::os::unix::fs::symlink("/not-here-skill", &broken).unwrap();
+    let roots = Roots {
+        projects: vec![project.clone()],
+        ..Default::default()
+    };
+    let scan = || catalog::scan(&h, &roots, &AtomicBool::default());
+    let data = scan();
+    let log = h.join("log");
+    let run = |e: &catalog::Entry| {
+        batch::execute(
+            &log,
+            vec![removal::inspect(e).unwrap()],
+            &AtomicBool::default(),
+        )
+        .remove(0)
+    };
+    let mut record = run(&data.broken[0]);
+    assert!(!broken.is_symlink());
+    history::undo(&log, &mut record, &roots, &scan()).unwrap();
+    assert!(broken.is_symlink());
+    let entry = &data.skills[0].entries[0];
+    assert!(!removal::allowed(entry, 2, &Scope::All, &roots));
+    let mut record = run(entry);
+    assert_eq!(record.state, "成功");
+    assert!(!src.exists());
+    history::undo(&log, &mut record, &roots, &scan()).unwrap();
+    assert!(src.is_dir());
+}

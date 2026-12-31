@@ -26,12 +26,16 @@ pub enum Mode {
     Convert,
     Move,
     Replace,
+    Remove,
+    Unlink,
 }
 impl Mode {
     pub fn title(self) -> &'static str {
         match self {
             Self::Copy => "复制",
             Self::Link => "软链接",
+            Self::Remove => "移除实际内容",
+            Self::Unlink => "解除链接",
             Self::Replace => "替换",
             Self::Move => "移动",
             Self::Convert => "链接转副本",
@@ -293,6 +297,9 @@ pub fn stage(c: &Change, id: &str) -> PathBuf {
 }
 pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
     let c = &r.item;
+    if matches!(c.mode, Mode::Remove | Mode::Unlink) {
+        return removal::remove(log, r);
+    }
     if resolve(&c.base, &c.folder)?.join(c.dst.file_name().unwrap()) != c.dst
         || c.src.canonicalize()? != c.src
         || revision(&c.src)? != c.version
