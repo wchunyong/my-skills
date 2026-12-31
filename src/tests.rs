@@ -347,3 +347,32 @@ fn project_lifecycle_and_stale_entries() {
     roots.projects.push(shop.clone());
     assert!(run(&roots).projects.contains(&shop));
 }
+#[test]
+fn known_sources_update_without_walking_parents() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let work = h.join("work");
+    let project = work.join("app");
+    fixture(&project, ".agents/skills/review");
+    let mut r = Roots {
+        parents: vec![work.clone()],
+        ..Default::default()
+    };
+    let first = catalog::scan(&h, &r, &AtomicBool::default());
+    r.remember(&first);
+    let paths = refresh::paths(&h, &r, &first);
+    let stamp = refresh::fingerprint(&paths);
+    fixture(&project, ".claude/skills/second");
+    fixture(&work, "new/.agents/skills/review");
+    fs::remove_dir_all(project.join(".agents/skills/review")).unwrap();
+    assert_ne!(refresh::fingerprint(&paths), stamp);
+    r.shallow = true;
+    let next = catalog::scan(&h, &r, &AtomicBool::default());
+    assert_eq!(next.projects.len(), 1);
+    assert_eq!(next.skills.len(), 1);
+    assert!(next.skills[0].path.ends_with("second"));
+    r.parents.clear();
+    let mut revoked = catalog::scan(&h, &r, &AtomicBool::default());
+    revoked.retain_offline(&first, &r);
+    assert!(revoked.skills.is_empty());
+}

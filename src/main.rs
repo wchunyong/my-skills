@@ -2,6 +2,7 @@ mod catalog;
 mod discovery;
 mod projects;
 mod reader;
+mod refresh;
 mod sources;
 mod transfer;
 mod view;
@@ -20,6 +21,7 @@ use std::{
 };
 
 enum Update {
+    Watch(u64, PathBuf, u64),
     Sample(PathBuf, String),
     Progress(u64, String, Option<Catalog>),
     Scan(u64, Catalog),
@@ -53,6 +55,7 @@ struct CopyPlan {
     agent: usize,
 }
 struct Client {
+    watch: refresh::Watch,
     projects_ui: projects::ProjectDialog,
     discovery: discovery::Discovery,
     sample: String,
@@ -89,6 +92,7 @@ impl Client {
     fn new(roots: Roots) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            watch: Default::default(),
             projects_ui: Default::default(),
             discovery: Default::default(),
             sample: String::new(),
@@ -129,12 +133,17 @@ impl Client {
         }
     }
     fn rescan(&mut self, ui: &Ui) {
+        self.scan_roots(ui, self.roots.clone())
+    }
+    fn scan_roots(&mut self, ui: &Ui, roots: Roots) {
+        self.watch.stamp = None;
+        self.watch.last = None;
+        self.watch.busy = false;
         self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::default();
         self.scan_id += 1;
         let id = self.scan_id;
         let stop = self.stop.clone();
-        let roots = self.roots.clone();
         self.scanning = true;
         self.discovery.paused = Arc::default();
         self.discovery.progress = "正在检查技能位置…".into();
@@ -185,6 +194,13 @@ impl Client {
         self.persist(ui);
     }
     fn persist(&mut self, ui: &Ui) {
+        self.clear();
+        self.catalog = Catalog::default();
+        self.recount();
+        self.rebuild();
+        self.plan = None;
+        refresh::forget_cache();
+        self.roots.known.retain(|p| !self.roots.ignored.contains(p));
         if let Err(e) = self.roots.save() {
             self.status = format!("无法保存项目列表 · {e}")
         }
@@ -203,6 +219,7 @@ impl Client {
         self.raw = false
     }
     fn load(&mut self, ui: &Ui, p: PathBuf) {
+        self.watch.stamp = None;
         self.file = p.clone();
         self.file_id += 1;
         let id = self.file_id;
@@ -321,6 +338,14 @@ impl Client {
     fn poll(&mut self, ui: &Ui) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Update::Watch(id, path, stamp) if id == self.scan_id => {
+                    self.watch.busy = false;
+                    if path == self.file
+                        && self.watch.stamp.replace(stamp).is_some_and(|s| s != stamp)
+                    {
+                        self.quick(ui, None)
+                    }
+                }
                 Update::Sample(p, msg) if p == self.extra.path => self.sample = msg,
                 Update::Progress(id, msg, data) if id == self.scan_id => {
                     self.discovery.progress = msg;
@@ -361,6 +386,10 @@ impl Client {
                         && let Err(e) = self.roots.save()
                     {
                         self.status = e.to_string()
+                    }
+                    self.watch.checked = refresh::now();
+                    if let Err(e) = refresh::save(&self.roots, &data) {
+                        self.status = format!("无法保存缓存 · {e}")
                     }
                     let old = self.selected.map(|i| self.catalog.skills[i].path.clone());
                     let file = self.file.clone();
@@ -417,7 +446,7 @@ impl Client {
                     match result {
                         Ok(p) => {
                             self.status = format!("已复制到 {}", brief(&p));
-                            self.rescan(ui)
+                            self.quick(ui, None)
                         }
                         Err(e) => self.status = format!("未复制 · {e}"),
                     }
@@ -445,9 +474,10 @@ impl App for Client {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if !self.started {
             self.started = true;
-            self.rescan(ui)
+            self.boot(ui)
         }
         self.poll(ui);
+        self.monitor(ui);
         self.draw(ui)
     }
 }

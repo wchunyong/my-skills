@@ -56,7 +56,11 @@ impl Client {
             self.projects(ui, p.clone(), false)
         }
         if ui.shortcut_pressed(Shortcut::command('r')) {
-            self.rescan(ui)
+            if let Scope::Project(p) = &self.scope {
+                self.quick(ui, Some(p.clone()))
+            } else {
+                self.rescan(ui)
+            }
         }
         let (mut l, mut m) = (self.left, self.middle);
         ui.resizable(&mut l)
@@ -726,21 +730,29 @@ impl Client {
             .title("管理扫描范围")
             .w(520)
             .children(|ui| {
-                self.exclusions_ui(ui);
-                self.manage_sources(ui);
-                ui.text("移出后停止扫描该目录，已单独添加的项目将保留。")
-                    .w_fill()
-                    .muted();
-                for p in self.roots.parents.clone() {
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text(brief(&p)).w_fill().truncate_middle();
-                        if ui.button("移出").outline().small().clicked() {
-                            self.roots.parents.retain(|r| r != &p);
-                            self.persist(ui);
-                            ui.close_dialog("roots")
+                ui.scroll().w_fill().h(335).children(|ui| {
+                    ui.column().gap(8).w_fill().children(|ui| {
+                        self.exclusions_ui(ui);
+                        self.manage_sources(ui);
+                        ui.text("移出后停止扫描该目录，已单独添加的项目将保留。")
+                            .w_fill()
+                            .muted();
+                        for p in self.roots.parents.clone() {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.text(brief(&p)).w_fill().truncate_middle();
+                                if ui.button("复扫").small().clicked() {
+                                    self.quick(ui, Some(p.clone()));
+                                    ui.close_dialog("roots")
+                                }
+                                if ui.button("移出").outline().small().clicked() {
+                                    self.roots.parents.retain(|r| r != &p);
+                                    self.persist(ui);
+                                    ui.close_dialog("roots")
+                                }
+                            });
                         }
                     });
-                }
+                });
             });
         ui.dialog("forget").title("移出项目").w(425).children(|ui| {
             if let Scope::Project(p) = self.scope.clone() {
