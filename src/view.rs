@@ -238,7 +238,7 @@ impl Client {
                             && !self.catalog.offline.contains(&p)
                         {
                             ui.column().w_fill().pl(16).gap(2).children(|ui| {
-                                for dir in self.catalog.locations(&p) {
+                                for dir in self.locations.get(&p).cloned().unwrap_or_default() {
                                     let title = if dir == p {
                                         "项目根目录".into()
                                     } else {
@@ -332,12 +332,7 @@ impl Client {
                         .text_color(if selected { t.accent } else { tint });
                     let mut caption = s.label();
                     if let Scope::Project(p) = &s {
-                        if self
-                            .catalog
-                            .projects
-                            .iter()
-                            .any(|q| p != q && q.file_name() == p.file_name())
-                        {
+                        if self.project_names.contains(&name(p)) {
                             caption = brief(p)
                         }
                         if self.catalog.offline.contains(p) {

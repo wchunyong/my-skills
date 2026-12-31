@@ -37,6 +37,26 @@ impl Entry {
     }
 }
 impl Catalog {
+    pub fn location_map(&self) -> HashMap<PathBuf, Vec<PathBuf>> {
+        let mut map: HashMap<_, _> = self
+            .projects
+            .iter()
+            .map(|p| (p.clone(), vec![p.clone()]))
+            .collect();
+        for e in self.skills.iter().flat_map(|s| &s.entries) {
+            if let Some(p) = &e.project
+                && let Some(d) = e.location()
+                && d != *p
+            {
+                map.entry(p.clone()).or_default().push(d);
+            }
+        }
+        for dirs in map.values_mut() {
+            dirs.sort();
+            dirs.dedup();
+        }
+        map
+    }
     pub fn locations(&self, p: &Path) -> Vec<PathBuf> {
         let mut locations = vec![p.to_owned()];
         locations.extend(
@@ -51,6 +71,9 @@ impl Catalog {
         locations
     }
     pub fn retain_offline(&mut self, old: &Self, roots: &Roots) {
+        if self.offline.is_empty() {
+            return;
+        }
         let mut previous = Self::default();
         for skill in &old.skills {
             let entries: Vec<_> = skill

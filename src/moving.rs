@@ -139,9 +139,7 @@ pub fn restore(log: &Path, r: &Record, roots: &Roots) -> io::Result<()> {
 
 pub fn fresh(mut roots: Roots, prior: &Catalog) -> Catalog {
     roots.shallow = true;
-    for p in &prior.projects {
-        roots.locations.insert(p.clone(), prior.locations(p));
-    }
+    roots.locations = prior.location_map();
     catalog::discover(
         &home(),
         &roots,

@@ -87,12 +87,14 @@ impl Client {
         let id = self.batch.generation;
         self.batch.preview = None;
         let mut plan = self.plan.clone().unwrap();
-        if plan.mode == batch::Mode::Move && !self.discovery.incomplete && !self.scanning {
-            plan.origins = moving::origins(&self.catalog, &self.scope, &self.roots)
-        }
+        let moving = plan.mode == batch::Mode::Move && !self.discovery.incomplete && !self.scanning;
+        let scope = self.scope.clone();
         let roots = self.roots.clone();
         let data = self.catalog.clone();
         self.task(ui).spawn(move || {
+            if moving {
+                plan.origins = moving::origins(&data, &scope, &roots)
+            }
             let mut items = batch::inspect(&plan, &roots);
             explain(&mut items, &data, &plan);
             Update::Preview(id, items)
@@ -164,8 +166,8 @@ impl Client {
             let mut places=vec![(0,"个人全局".to_owned())];let mut locations=vec![(None,false)];
             for p in &self.catalog.projects{
                 if self.catalog.offline.contains(p){continue}
-                for dir in self.catalog.locations(p){
-                    places.push((places.len(),brief(&dir)));locations.push((Some(dir),false))
+                for dir in self.locations.get(p).into_iter().flatten(){
+                    places.push((places.len(),brief(dir)));locations.push((Some(dir.clone()),false))
                 }
             }
             for s in &self.roots.sources{if s.writable{places.push((places.len(),format!("{} · {}",s.label,brief(&s.path))));locations.push((Some(s.path.clone()),true))}}
@@ -207,15 +209,22 @@ impl Client {
             let Some(items)=&self.batch.preview else{ui.text("正在检查完整包和实际路径…");return};
             let ready=items.iter().filter(|c|c.ready).count();
             ui.text(format!("{} 项技能 · {} 个目标 · {} 次写入 · {} 项跳过",plan.sources.len(),plan.targets.len(),ready,items.len()-ready)).font_semibold();
-            let mut resolve=None;ui.scroll().h(186).w_fill().children(|ui|{ui.column().w_fill().gap(5).children(|ui|{
-                if items.is_empty(){for p in &plan.sources{ui.text(brief(p)).w_fill().truncate_middle();}}
-                for (idx,item) in items.iter().enumerate(){
-                    ui.text(format!("{}  →  {}",brief(&item.src),brief(&item.dst))).w_fill().selectable();
-                    ui.row().w_fill().children(|ui|{ui.text(&item.info).muted().w_fill();
+            let mut resolve=None;
+            if items.is_empty(){
+                ui.list(plan.sources.len()).row_height(28).fill().h(164).show(|ui,i|{ui.text(brief(&plan.sources[i])).w_fill().truncate_middle();});
+            }else{
+                ui.list(items.len()).row_height(66).fill().h(164).show(|ui,idx|{
+                    let item=&items[idx];
+                    ui.column().fill().gap(2).children(|ui|{
+                    let paths=format!("{} → {}",brief(&item.src),brief(&item.dst));
+                    let line=ui.text(&paths).w_fill().truncate_middle().response();ui.tooltip(&line,&paths);
+                    ui.row().w_fill().children(|ui|{
+                        let hint=ui.text(&item.info).muted().w_fill().truncate().response();ui.tooltip(&hint,&item.info);
                         if plan.mode==batch::Mode::Copy&&!item.ready&&["同名","大小写","争用","其他链接"].iter().any(|s|item.info.contains(s))&&ui.button("比较与处理").small().outline().clicked(){resolve=Some(idx)}
                     });ui.separator();
-                }
-            });});
+                    });
+                });
+            }
             let mode=plan.mode;
             let auto=self.batch.auto.take()==Some(self.batch.generation)&&!self.copying&&!self.scanning&&!ui.key_pressed(cpui::Key::Escape)&&safe_drop(plan,items,&self.catalog);
             if let Some(index)=resolve{

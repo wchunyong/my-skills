@@ -8,7 +8,9 @@ use std::{
 };
 
 pub fn home() -> PathBuf {
-    std::env::home_dir().unwrap_or_default()
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::home_dir().unwrap_or_default())
+        .clone()
 }
 pub fn brief(p: &Path) -> String {
     let h = home();
@@ -256,6 +258,7 @@ struct Scan<'a> {
     data: Catalog,
     index: HashMap<PathBuf, usize>,
     seen: HashSet<PathBuf>,
+    project_set: HashSet<PathBuf>,
     global: Vec<PathBuf>,
     roots: &'a Roots,
     stop: &'a AtomicBool,
@@ -640,9 +643,7 @@ impl Scan<'_> {
                     }
                     _ => (),
                 }
-                if self.source(&src, i, Some(owner))
-                    && !self.data.projects.iter().any(|p| p == owner)
-                {
+                if self.source(&src, i, Some(owner)) && self.project_set.insert(owner.into()) {
                     self.data.projects.push(owner.into())
                 }
             }
@@ -691,6 +692,7 @@ pub fn discover(
         roots,
         stop,
         seen: HashSet::new(),
+        project_set: HashSet::new(),
     };
     for (i, a) in AGENTS.iter().enumerate() {
         if i > SHARED {
@@ -824,7 +826,7 @@ pub fn discover(
             if roots.blocks(p) || roots.ignored.contains(p) {
                 continue;
             }
-            if !s.data.projects.contains(p) {
+            if s.project_set.insert(p.clone()) {
                 s.data.projects.push(p.clone())
             }
             s.walk(p, home, true)
@@ -846,7 +848,7 @@ pub fn discover(
             s.data.offline.insert(p.clone());
             s.error(p, "离线、无权限或真实位置变化");
         }
-        if !s.data.projects.contains(p) {
+        if s.project_set.insert(p.clone()) {
             s.data.projects.push(p.clone())
         }
     }
@@ -866,7 +868,7 @@ pub fn discover(
         if path.canonicalize().is_ok_and(|p| s.index.contains_key(&p)) {
             s.add(&path, a, owner.as_deref());
             if let Some(owner) = owner
-                && !s.data.projects.contains(&owner)
+                && s.project_set.insert(owner.clone())
             {
                 s.data.projects.push(owner)
             }
@@ -915,8 +917,9 @@ impl Catalog {
                 self.skills.push(s)
             }
         }
+        let mut projects: HashSet<_> = self.projects.iter().cloned().collect();
         for p in other.projects {
-            if !self.projects.contains(&p) {
+            if projects.insert(p.clone()) {
                 self.projects.push(p)
             }
         }

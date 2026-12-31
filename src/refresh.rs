@@ -57,9 +57,9 @@ pub fn paths(home: &Path, r: &Roots, c: &Catalog) -> Vec<PathBuf> {
         .map(|a| home.join(a.global))
         .collect();
     paths.extend(r.sources.iter().map(|s| s.path.clone()));
-    for p in &c.projects {
-        paths.push(p.clone());
-        for dir in c.locations(p) {
+    for (p, dirs) in c.location_map() {
+        paths.push(p);
+        for dir in dirs {
             for a in &AGENTS[..=SHARED] {
                 if !a.local.is_empty() {
                     paths.push(dir.join(a.local))
@@ -132,9 +132,7 @@ impl Client {
         let mut roots = self.roots.clone();
         roots.shallow = true;
         roots.candidates = self.catalog.candidates.clone();
-        for p in &self.catalog.projects {
-            roots.locations.insert(p.clone(), self.catalog.locations(p));
-        }
+        roots.locations = self.catalog.location_map();
         roots.focus = only;
         self.scan_roots(ui, roots)
     }
