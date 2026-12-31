@@ -1,0 +1,260 @@
+use super::*;
+use catalog::{AGENTS, SHARED};
+use package::revision;
+use serde::{Deserialize, Serialize};
+use std::{fs, io, time::SystemTime};
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub base: PathBuf,
+    pub agent: usize,
+    pub folder: PathBuf,
+}
+impl Target {
+    pub fn new(project: Option<&Path>, agent: usize) -> Self {
+        Self {
+            base: project.map(Path::to_owned).unwrap_or_else(home),
+            agent,
+            folder: catalog::destination(agent, project),
+        }
+    }
+}
+#[derive(Clone, Default)]
+pub struct CopyPlan {
+    pub sources: Vec<PathBuf>,
+    pub targets: Vec<Target>,
+    pub pick: usize,
+    pub agent: usize,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Change {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub base: PathBuf,
+    pub folder: PathBuf,
+    pub version: String,
+    pub info: String,
+    pub ready: bool,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Record {
+    pub id: String,
+    pub time: u64,
+    pub item: Change,
+    pub state: String,
+}
+pub fn journal() -> PathBuf {
+    home().join(".my-skills/history")
+}
+pub fn save(log: &Path, r: &Record) -> io::Result<()> {
+    fs::create_dir_all(log)?;
+    let tmp = log.join(format!("{}.tmp", r.id));
+    fs::write(&tmp, serde_json::to_vec(r)?)?;
+    fs::rename(tmp, log.join(format!("{}.json", r.id)))
+}
+pub fn unique() -> String {
+    format!(
+        "{}-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id()
+    )
+}
+pub fn resolve(base: &Path, folder: &Path) -> io::Result<PathBuf> {
+    if !base.is_absolute()
+        || base.canonicalize()? != base
+        || !base.is_dir()
+        || !folder.starts_with(base)
+    {
+        return Err(io::Error::other("目标根离线或已改变"));
+    }
+    let mut dir = base.to_owned();
+    for part in folder.strip_prefix(base).unwrap().components() {
+        let std::path::Component::Normal(segment) = part else {
+            return Err(io::Error::other("非法路径"));
+        };
+        dir.push(segment);
+        match dir.symlink_metadata() {
+            Ok(_) => {
+                dir = dir.canonicalize()?;
+                if !dir.starts_with(base) || !dir.is_dir() {
+                    return Err(io::Error::other("父级链接越界或不是目录"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(dir)
+}
+pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
+    let mut changes: Vec<Change> = vec![];
+    let mut taken = HashMap::<String, usize>::new();
+    for src in &plan.sources {
+        let stamp = revision(src).map_err(|e| e.to_string());
+        for t in &plan.targets {
+            let mut c = Change {
+                src: src.clone(),
+                dst: t.folder.join(name(src)),
+                base: t.base.clone(),
+                folder: t.folder.clone(),
+                version: stamp.clone().unwrap_or_default(),
+                info: String::new(),
+                ready: false,
+            };
+            let check = || -> io::Result<(PathBuf, String, bool)> {
+                let hash = stamp.as_ref().map_err(|e| io::Error::other(e.clone()))?;
+                let physical = resolve(&t.base, &t.folder)?;
+                let dst = physical.join(src.file_name().ok_or(io::Error::other("无效来源"))?);
+                if roots.blocks(&c.dst)
+                    || roots.blocks(&dst)
+                    || roots.blocks(src)
+                    || physical.starts_with(src)
+                    || src.starts_with(&dst) && &dst != src
+                {
+                    return Err(io::Error::other("排除范围或源与目标相互包含"));
+                }
+                if t.agent != catalog::CUSTOM
+                    && !AGENTS[..=SHARED].iter().any(|a| {
+                        !a.local.is_empty()
+                            && (physical.ends_with(a.local) || physical.ends_with(a.global))
+                    })
+                {
+                    return Err(io::Error::other("父级链接未指向已知技能目录"));
+                }
+                if dst.canonicalize().as_ref().ok() == Some(src) {
+                    return Ok((dst, "已关联".into(), false));
+                }
+                if dst.is_symlink() {
+                    return Ok((dst, "目标为其他链接，跳过".into(), false));
+                }
+                if dst.try_exists()? {
+                    let info = if &revision(&dst)? == hash {
+                        "完整内容相同 · 独立副本"
+                    } else {
+                        "同名内容不同 · 默认跳过"
+                    };
+                    return Ok((dst, info.into(), false));
+                }
+                if physical.is_dir()
+                    && fs::read_dir(&physical)?.flatten().any(|e| {
+                        e.file_name().to_string_lossy().to_lowercase() == name(src).to_lowercase()
+                    })
+                {
+                    return Ok((dst, "大小写冲突 · 跳过".into(), false));
+                }
+                Ok((
+                    dst,
+                    if physical.is_dir() {
+                        "新增副本"
+                    } else {
+                        "新建技能目录并复制"
+                    }
+                    .into(),
+                    true,
+                ))
+            };
+            match check() {
+                Err(e) => c.info = e.to_string(),
+                Ok((dst, info, ready)) => {
+                    c.dst = dst;
+                    c.info = info;
+                    c.ready = ready;
+                    let key = c.dst.to_string_lossy().to_lowercase();
+                    if let Some(idx) = taken.get(&key) {
+                        let prior = &mut changes[*idx];
+                        if prior.version == c.version {
+                            prior.info.push_str(" · 合并重复目标");
+                            continue;
+                        }
+                        prior.ready = false;
+                        prior.info = "多个来源争用，跳过".into();
+                        c.ready = false;
+                        c.info = prior.info.clone();
+                    } else {
+                        taken.insert(key, changes.len());
+                    }
+                }
+            }
+            changes.push(c)
+        }
+    }
+    changes
+}
+pub fn claim(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        let a = CString::new(src.as_os_str().as_encoded_bytes())?;
+        let b = CString::new(dst.as_os_str().as_encoded_bytes())?;
+        // Atomic no-clobber publication on the same volume.
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::other("目标已存在"));
+        }
+        fs::rename(src, dst)
+    }
+}
+pub fn stage(c: &Change, id: &str) -> PathBuf {
+    c.dst.with_file_name(format!(".my-skills-{id}"))
+}
+pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
+    let c = &r.item;
+    if resolve(&c.base, &c.folder)?.join(c.dst.file_name().unwrap()) != c.dst
+        || c.src.canonicalize()? != c.src
+        || revision(&c.src)? != c.version
+        || c.dst.symlink_metadata().is_ok()
+    {
+        return Err(io::Error::other("预览后路径或内容改变，请重新检查"));
+    }
+    let tmp = stage(c, &r.id);
+    transfer::copy(&c.src, &c.base, &tmp)?;
+    let result = (|| {
+        if revision(&tmp)? != c.version
+            || revision(&c.src)? != c.version
+            || resolve(&c.base, &c.folder)?.as_path() != c.dst.parent().unwrap()
+        {
+            return Err(io::Error::other("写入期间路径或内容发生变化"));
+        }
+        save(log, r)?;
+        claim(&tmp, &c.dst)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(tmp);
+    }
+    result
+}
+pub fn execute(log: &Path, items: Vec<Change>, cancel: &AtomicBool) -> Vec<Record> {
+    let mut results = vec![];
+    for item in items {
+        let mut r = Record {
+            id: unique(),
+            item,
+            time: refresh::now(),
+            state: "执行中".into(),
+        };
+        r.state = if !r.item.ready {
+            format!("跳过 · {}", r.item.info)
+        } else if cancel.load(Ordering::Relaxed) {
+            "已取消".into()
+        } else {
+            match apply(log, &r) {
+                Ok(()) => "成功".into(),
+                Err(e) => format!("失败 · {e}"),
+            }
+        };
+        if let Err(e) = save(log, &r) {
+            r.state.push_str(&format!(" · 记录保存失败 {e}"))
+        }
+        results.push(r)
+    }
+    results
+}

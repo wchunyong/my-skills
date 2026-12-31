@@ -1,5 +1,5 @@
 use super::*;
-use catalog::{AGENTS, SHARED, destination};
+use catalog::{AGENTS, SHARED};
 use cpui::{FileDialog, IconName as I, Shortcut};
 use std::process::Command;
 const SIDE: Color = Color::hex(0x17191e);
@@ -62,6 +62,7 @@ impl Client {
                 self.rescan(ui)
             }
         }
+        self.batch.hint.clear();
         let (mut l, mut m) = (self.left, self.middle);
         ui.resizable(&mut l)
             .min(174)
@@ -110,7 +111,10 @@ impl Client {
                         self.stop.store(true, Ordering::Relaxed)
                     }
                 } else if self.copying {
-                    ui.text("正在复制…");
+                    ui.text("正在执行…");
+                    if ui.button("取消剩余").small().clicked() {
+                        self.batch.cancel.store(true, Ordering::Relaxed)
+                    }
                 }
                 let note = if self.scanning {
                     self.discovery.progress.clone()
@@ -140,8 +144,8 @@ impl Client {
                     .muted();
                 }
             });
-        if let Some(s) = ui.drag_payload::<PathBuf>() {
-            let text = name(s);
+        if let Some(s) = ui.drag_payload::<Vec<PathBuf>>() {
+            let text = format!("复制 {} 项  {}", s.len(), self.batch.hint);
             ui.drag_preview(|ui| {
                 ui.row().p(8).gap(6).bg(ACTIVE).rounded(6).children(|ui| {
                     ui.icon(I::Package);
@@ -149,6 +153,7 @@ impl Client {
                 });
             });
         }
+        self.distribute(ui);
         self.compare_ui(ui);
         self.filters(ui);
         self.project_ui(ui);
@@ -307,26 +312,33 @@ impl Client {
                 };
                 ui.tooltip(&r, info);
             }
-            if !self.copying
-                && !matches!(&s,Scope::Project(p) if self.catalog.offline.contains(p))
-                && matches!(
-                    s,
-                    Scope::Global | Scope::Project(_) | Scope::Agent(0..=6) | Scope::Agent(SHARED)
-                )
-                && let Some(source) = ui.drop_target::<PathBuf>(&r).drop()
-            {
-                let agent = if let Scope::Agent(i) = s { i } else { SHARED };
-                let project = if let Scope::Project(ref p) = s {
-                    Some(p.clone())
-                } else {
-                    None
-                };
-                self.plan = Some(CopyPlan {
-                    source,
-                    project,
-                    agent,
-                });
-                ui.open_dialog("copy");
+            if !self.copying {
+                let mut drop = ui.drop_target::<Vec<PathBuf>>(&r);
+                if drop.hovered() {
+                    if !matches!(&s,Scope::Project(p) if self.catalog.offline.contains(p))
+                        && matches!(
+                            s,
+                            Scope::Global
+                                | Scope::Project(_)
+                                | Scope::Agent(0..=6)
+                                | Scope::Agent(SHARED)
+                        )
+                    {
+                        let agent = if let Scope::Agent(i) = s { i } else { SHARED };
+                        let project = if let Scope::Project(ref p) = s {
+                            Some(p.as_path())
+                        } else {
+                            None
+                        };
+                        let target = batch::Target::new(project, agent);
+                        self.batch.hint = brief(&target.folder);
+                        if let Some(src) = drop.drop() {
+                            self.begin(ui, src, Some(target))
+                        }
+                    } else {
+                        self.batch.hint = "无法写入此位置".into()
+                    }
+                }
             }
         });
     }
@@ -425,6 +437,7 @@ impl Client {
                 });
                 return;
             }
+            self.multi_bar(ui);
             let mut chosen = None;
             ui.key((&self.scope, &self.query), |ui| {
                 ui.list(self.rows.len())
@@ -442,7 +455,9 @@ impl Client {
                                     0,
                                     if open { I::FolderOpen } else { I::Folder },
                                     if open { t.accent } else { GOLD },
-                                    self.selected == Some(*i),
+                                    self.batch.marked.contains(&s.path)
+                                        || (self.batch.marked.is_empty()
+                                            && self.selected == Some(*i)),
                                     s.linked(),
                                     true,
                                 )
@@ -558,7 +573,7 @@ impl Client {
                             });
                         ui.tooltip(&r, brief(path));
                         if depth == 0 {
-                            ui.drag_source(&r, || path.clone());
+                            ui.drag_source(&r, || self.payload(path));
                         }
                         if r.clicked() {
                             chosen = Some(row.clone())
@@ -566,7 +581,13 @@ impl Client {
                     });
             });
             match chosen {
-                Some(Row::Skill(i)) => self.select(ui, i, true),
+                Some(Row::Skill(i)) => {
+                    let mods = ui.input();
+                    self.mark(i, mods.command, mods.shift);
+                    if !mods.command && !mods.shift {
+                        self.select(ui, i, true)
+                    }
+                }
                 Some(Row::File(f, _)) if f.dir => self.expand(ui, f.path),
                 Some(Row::File(f, _)) => self.load(ui, f.path),
                 _ => (),
@@ -835,50 +856,6 @@ impl Client {
                     }
                 });
             }
-        });
-        ui.dialog("copy").title("复制技能").w(510).children(|ui| {
-            let task = self.task(ui);
-            let Some(plan) = &mut self.plan else { return };
-            label(ui, "保留原件");
-            ui.text(brief(&plan.source)).w_fill().selectable();
-            label(ui, "写入位置");
-            ui.flow().w_fill().gap(6).children(|ui| {
-                for i in [SHARED, 0, 1, 2, 3, 4, 5, 6] {
-                    let b = ui.button(AGENTS[i].name).small();
-                    if (if plan.agent == i {
-                        b.primary()
-                    } else {
-                        b.outline()
-                    })
-                    .clicked()
-                    {
-                        plan.agent = i
-                    }
-                }
-            });
-            let dst = destination(plan.agent, plan.project.as_deref()).join(name(&plan.source));
-            ui.text(brief(&dst)).w_fill().selectable();
-            ui.text("创建独立副本，保留现有同名项。其他读取此目录的 Agent 也可能发现它。")
-                .w_fill()
-                .muted();
-            ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("取消").ghost().clicked() {
-                    ui.close_dialog("copy")
-                }
-                if ui.button("确认复制").primary().clicked() {
-                    let src = plan.source.clone();
-                    let base = plan.project.clone().unwrap_or_else(home);
-                    self.copying = true;
-                    task.spawn(move || {
-                        Update::Copied(
-                            transfer::copy(&src, &base, &dst)
-                                .map(|_| dst)
-                                .map_err(|e| e.to_string()),
-                        )
-                    });
-                    ui.close_dialog("copy")
-                }
-            });
         });
     }
 }

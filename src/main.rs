@@ -1,6 +1,8 @@
 mod availability;
+mod batch;
 mod catalog;
 mod discovery;
+mod distribute;
 mod package;
 mod projects;
 mod reader;
@@ -30,7 +32,8 @@ enum Update {
     Scan(u64, Catalog),
     Tree(u64, PathBuf, Result<Vec<FileRow>, String>),
     File(u64, Result<Document, String>),
-    Copied(Result<PathBuf, String>),
+    Preview(u64, Vec<batch::Change>),
+    Finished(Vec<batch::Record>),
 }
 struct Task {
     tx: Sender<Update>,
@@ -52,12 +55,9 @@ enum Row {
     Skill(usize),
     File(FileRow, usize),
 }
-struct CopyPlan {
-    source: PathBuf,
-    project: Option<PathBuf>,
-    agent: usize,
-}
+use batch::CopyPlan;
 struct Client {
+    batch: distribute::Batch,
     diff: package::Diff,
     filters: availability::Filter,
     states: HashMap<usize, (u8, String)>,
@@ -100,6 +100,7 @@ impl Client {
         Self {
             filters: Default::default(),
             states: Default::default(),
+            batch: Default::default(),
             diff: Default::default(),
             watch: Default::default(),
             projects_ui: Default::default(),
@@ -208,6 +209,11 @@ impl Client {
         self.catalog = Catalog::default();
         self.recount();
         self.rebuild();
+        let generation = self.batch.generation + 1;
+        self.batch = distribute::Batch {
+            generation,
+            ..Default::default()
+        };
         self.plan = None;
         refresh::forget_cache();
         self.roots.known.retain(|p| !self.roots.ignored.contains(p));
@@ -277,6 +283,8 @@ impl Client {
         }
     }
     fn filter(&mut self, ui: &Ui) {
+        self.batch.marked.clear();
+        self.batch.anchor = None;
         self.rebuild();
         if self
             .selected
@@ -360,7 +368,7 @@ impl Client {
         }
         self.counts.insert(Scope::Issues, self.catalog.issues.len());
     }
-    fn poll(&mut self, ui: &Ui) {
+    fn poll(&mut self, ui: &mut Ui) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Update::Diff(id, text) if id == self.diff.generation => self.diff.output = text,
@@ -467,15 +475,21 @@ impl Client {
                         Err(e) => self.error = e,
                     }
                 }
-                Update::Copied(result) => {
+                Update::Preview(id, items) if id == self.batch.generation => {
+                    self.batch.preview = Some(items)
+                }
+                Update::Finished(results) => {
                     self.copying = false;
-                    match result {
-                        Ok(p) => {
-                            self.status = format!("已复制到 {}", brief(&p));
-                            self.quick(ui, None)
-                        }
-                        Err(e) => self.status = format!("未复制 · {e}"),
-                    }
+                    let successes = results.iter().filter(|r| r.state == "成功").count();
+                    self.status = format!(
+                        "成功 {} · 跳过、取消或失败 {}",
+                        successes,
+                        results.len() - successes
+                    );
+                    self.batch.results = results;
+                    self.batch.marked.clear();
+                    self.quick(ui, None);
+                    ui.open_dialog("results")
                 }
                 _ => (),
             }

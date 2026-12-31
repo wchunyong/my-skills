@@ -155,23 +155,23 @@ fn browse_and_drop() {
     let mut ctx = Context::new(palette());
     let mut target = Offscreen::new(1240., 806., 1.).unwrap();
     ready(&mut ctx, &mut target, &mut app);
-    click(&mut ctx, &mut target, &mut app, 306., 111.);
+    click(&mut ctx, &mut target, &mut app, 306., 147.);
     assert_eq!(app.selected, Some(0));
     assert_eq!(app.rows.len(), 4);
     assert!(app.doc.is_some());
-    click(&mut ctx, &mut target, &mut app, 314., 179.);
+    click(&mut ctx, &mut target, &mut app, 314., 215.);
     assert_eq!(app.rows.len(), 5);
-    click(&mut ctx, &mut target, &mut app, 338., 209.);
+    click(&mut ctx, &mut target, &mut app, 338., 245.);
     assert!(app.file.ends_with("run.py"));
     assert_eq!(app.doc.as_ref().unwrap().text, "print('test')");
     click(&mut ctx, &mut target, &mut app, 76., 103.);
     assert_eq!(app.scope, Scope::Global);
     assert!(app.doc.as_ref().unwrap().text.contains("代码审查"));
-    ctx.input.pointer = Some((300., 111.));
+    ctx.input.pointer = Some((300., 147.));
     ctx.input.down = true;
     ctx.input.pressed = true;
     ctx.frame(&mut target, &mut app);
-    ctx.input.pointer = Some((240., 110.));
+    ctx.input.pointer = Some((240., 146.));
     ctx.frame(&mut target, &mut app);
     ctx.input.pointer = Some((80., 103.));
     ctx.frame(&mut target, &mut app);
@@ -180,6 +180,9 @@ fn browse_and_drop() {
     ctx.frame(&mut target, &mut app);
     ready(&mut ctx, &mut target, &mut app);
     assert!(app.plan.is_some());
+    if std::env::var_os("CHECK_UI").is_some() {
+        snapshot(&target, "target/drop.png");
+    }
     assert!(!app.copying);
 }
 
@@ -440,4 +443,83 @@ fn scripts_are_part_of_the_package() {
         fs::set_permissions(b.join("scripts/run.py"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(package::compare(&a, &b).unwrap().contains("权限变化"));
     }
+}
+
+fn batch_fixture(h: &Path) -> CopyPlan {
+    let mut plan = CopyPlan::default();
+    for key in ["one", "two", "three"] {
+        fixture(h, &format!("src/{key}"));
+        plan.sources.push(h.join("src").join(key));
+    }
+    for key in ["B", "C"] {
+        fs::create_dir(h.join(key)).unwrap();
+        plan.targets.push(batch::Target::new(Some(&h.join(key)), 0))
+    }
+    fixture(h, "B/.agents/skills/one");
+    fixture(h, "C/.agents/skills/two");
+    fs::write(h.join("C/.agents/skills/two/scripts/run.py"), "different").unwrap();
+    plan
+}
+#[test]
+fn batch_safe_only() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let plan = batch_fixture(&h);
+    let items = batch::inspect(&plan, &Roots::default());
+    assert_eq!(items.len(), 6);
+    assert_eq!(items.iter().filter(|c| c.ready).count(), 4);
+    let results = batch::execute(&h.join("log"), items, &AtomicBool::default());
+    assert_eq!(results.iter().filter(|r| r.state == "成功").count(), 4);
+    assert_eq!(
+        fs::read_to_string(h.join("C/.agents/skills/two/scripts/run.py")).unwrap(),
+        "different"
+    );
+    assert_eq!(
+        batch::inspect(&plan, &Roots::default())
+            .iter()
+            .filter(|i| i.ready)
+            .count(),
+        0
+    );
+}
+#[cfg(unix)]
+#[test]
+fn shared_destinations_and_stale_previews() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let mut plan = batch_fixture(&h);
+    plan.targets.truncate(1);
+    fs::create_dir(h.join("B/.claude")).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills", h.join("B/.claude/skills")).unwrap();
+    plan.targets.push(batch::Target::new(Some(&h.join("B")), 1));
+    let items = batch::inspect(&plan, &Roots::default());
+    assert_eq!(items.len(), 3);
+    fs::write(h.join("src/two/SKILL.md"), "changed").unwrap();
+    fs::create_dir(h.join("B/.agents/skills/three")).unwrap();
+    let result = batch::execute(&h.join("log"), items, &AtomicBool::default());
+    assert_eq!(
+        result
+            .iter()
+            .filter(|r| r.state.starts_with("失败"))
+            .count(),
+        2
+    );
+    assert!(!h.join("B/.agents/skills/two").exists());
+}
+#[test]
+fn drag_selection_uses_visible_items() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    for i in 0..4 {
+        fixture(&h, &format!(".agents/skills/s{i}"));
+    }
+    let mut app = Client::new(Default::default());
+    app.catalog = catalog::scan(&h, &app.roots, &app.stop);
+    app.rebuild();
+    app.mark(0, false, false);
+    app.mark(2, false, true);
+    assert_eq!(app.payload(&app.catalog.skills[1].path).len(), 3);
+    assert_eq!(app.payload(&app.catalog.skills[3].path).len(), 1);
+    app.mark(1, true, false);
+    assert_eq!(app.batch.marked.len(), 2);
 }
