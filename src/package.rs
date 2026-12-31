@@ -58,6 +58,9 @@ fn manifest(root: &Path, strict: bool) -> io::Result<BTreeMap<PathBuf, Item>> {
     Ok(files)
 }
 pub fn revision(p: &Path) -> io::Result<String> {
+    renamed(p, "")
+}
+pub fn renamed(p: &Path, text: &str) -> io::Result<String> {
     let mut digest = blake3::Hasher::new();
     for (rel, item) in manifest(p, true)? {
         let bytes = rel.as_os_str().as_encoded_bytes();
@@ -65,6 +68,11 @@ pub fn revision(p: &Path) -> io::Result<String> {
             .update(&(bytes.len() as u64).to_le_bytes())
             .update(bytes);
         if let Item::File(mode, hash) = item {
+            let hash = if !text.is_empty() && rel == Path::new("SKILL.md") {
+                blake3::hash(text.as_bytes())
+            } else {
+                hash
+            };
             digest
                 .update(b"F")
                 .update(&mode.to_le_bytes())

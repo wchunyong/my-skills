@@ -1,6 +1,7 @@
 mod availability;
 mod batch;
 mod catalog;
+mod conflict;
 mod discovery;
 mod distribute;
 mod history;
@@ -28,6 +29,7 @@ use std::{
 };
 
 enum Update {
+    Conflict(u64, usize, Option<String>, String),
     History(Vec<batch::Record>),
     Undone(String),
     Diff(u64, String),
@@ -62,6 +64,7 @@ enum Row {
 }
 use batch::CopyPlan;
 struct Client {
+    conflict: conflict::Conflict,
     history: history::History,
     batch: distribute::Batch,
     diff: package::Diff,
@@ -108,6 +111,7 @@ impl Client {
             states: Default::default(),
             history: Default::default(),
             batch: Default::default(),
+            conflict: Default::default(),
             diff: Default::default(),
             watch: Default::default(),
             projects_ui: Default::default(),
@@ -378,6 +382,12 @@ impl Client {
     fn poll(&mut self, ui: &mut Ui) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Update::Conflict(id, index, version, diff)
+                    if id == self.batch.generation && self.conflict.row == Some(index) =>
+                {
+                    self.conflict.diff = diff;
+                    self.conflict.previous = version
+                }
                 Update::Diff(id, text) if id == self.diff.generation => self.diff.output = text,
                 Update::Watch(id, path, stamp) if id == self.scan_id => {
                     self.watch.busy = false;

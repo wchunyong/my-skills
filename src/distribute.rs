@@ -181,19 +181,32 @@ impl Client {
             let Some(items)=&self.batch.preview else{ui.text("正在检查完整包和实际路径…");return};
             let ready=items.iter().filter(|c|c.ready).count();
             ui.text(format!("{} 项技能 · {} 个目标 · {} 次写入 · {} 项跳过",plan.sources.len(),plan.targets.len(),ready,items.len()-ready)).font_semibold();
-            ui.scroll().h(186).w_fill().children(|ui|{ui.column().w_fill().gap(5).children(|ui|{
+            let mut resolve=None;ui.scroll().h(186).w_fill().children(|ui|{ui.column().w_fill().gap(5).children(|ui|{
                 if items.is_empty(){for p in &plan.sources{ui.text(brief(p)).w_fill().truncate_middle();}}
-                for item in items{
+                for (idx,item) in items.iter().enumerate(){
                     ui.text(format!("{}  →  {}",brief(&item.src),brief(&item.dst))).w_fill().selectable();
-                    ui.text(&item.info).muted().w_fill();ui.separator();
+                    ui.row().w_fill().children(|ui|{ui.text(&item.info).muted().w_fill();
+                        if plan.mode==batch::Mode::Copy&&!item.ready&&["同名","大小写","争用","其他链接"].iter().any(|s|item.info.contains(s))&&ui.button("比较与处理").small().outline().clicked(){resolve=Some(idx)}
+                    });ui.separator();
                 }
             });});
-            let mode=plan.mode;ui.row().w_fill().gap(8).justify_end().children(|ui|{
+            let mode=plan.mode;
+            if let Some(index)=resolve{
+                let id=self.batch.generation;let item=items[index].clone();
+                self.conflict=conflict::Conflict{row:Some(index),diff:"正在比较…".into(),..Default::default()};
+                self.task(ui).spawn(move||{
+                    let previous=package::revision(&item.dst).ok();
+                    let diff=package::compare(&item.src,&item.dst).unwrap_or_else(|e|e.to_string());
+                    Update::Conflict(id,index,previous,diff)
+                });
+                ui.close_dialog("copy");ui.open_dialog("conflict");return
+            }
+            ui.row().w_fill().gap(8).justify_end().children(|ui|{
                 if ui.button("取消").ghost().clicked(){ui.close_dialog("copy")}
                 if ui.button(format!("确认{} {ready} 项",mode.title())).primary().disabled(ready==0||self.copying).clicked(){
                     let mut items=self.batch.preview.take().unwrap();let prior=self.catalog.clone();let roots=self.roots.clone();
                     self.copying=true;self.batch.cancel=Arc::default();let cancel=self.batch.cancel.clone();
-                    self.task(ui).spawn(move||{if mode==batch::Mode::Move{moving::recheck(&mut items,roots,&prior)}Update::Finished(batch::execute(&batch::journal(),items,&cancel))});
+                    self.task(ui).spawn(move||{if mode==batch::Mode::Move||items.iter().any(|i|i.mode==batch::Mode::Replace){moving::recheck(&mut items,roots,&prior)}Update::Finished(batch::execute(&batch::journal(),items,&cancel))});
                     ui.close_dialog("copy");
                 }
             });

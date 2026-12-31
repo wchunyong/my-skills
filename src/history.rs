@@ -108,7 +108,12 @@ pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Re
     } else {
         return Err(io::Error::other("原目标不存在，请人工核对"));
     };
-    if revision(path)? != c.version {
+    let after = if c.after.is_empty() {
+        &c.version
+    } else {
+        &c.after
+    };
+    if &revision(path)? != after {
         return Err(io::Error::other("副本已修改，保留用户内容"));
     }
     if c.mode == batch::Mode::Move {
@@ -119,12 +124,18 @@ pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Re
     if path != &hold {
         claim(path, &hold)?;
     }
-    if revision(&hold)? != c.version {
+    if &revision(&hold)? != after {
         let _ = claim(&hold, &c.dst);
         return Err(io::Error::other("检测到并发编辑，撤销已暂停"));
     }
     if c.mode == batch::Mode::Convert
         && let Err(e) = links::create(&c.src, &c.dst)
+    {
+        let _ = claim(&hold, &c.dst);
+        return Err(e);
+    }
+    if c.mode == batch::Mode::Replace
+        && let Err(e) = conflict::restore(log, r, roots)
     {
         let _ = claim(&hold, &c.dst);
         return Err(e);
@@ -192,7 +203,8 @@ impl Client {
                     ui.column().w_fill().gap(7).children(|ui| {
                         for r in &self.history.rows {
                             let line = format!(
-                                "{}   {}  →  {}",
+                                "{}  {}   {}  →  {}",
+                                r.item.mode.title(),
                                 date(r.time),
                                 brief(&r.item.src),
                                 brief(&r.item.dst)

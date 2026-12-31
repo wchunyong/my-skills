@@ -154,6 +154,19 @@ pub fn recheck(items: &mut [Change], roots: Roots, prior: &Catalog) {
     let live = fresh(roots, prior);
     for c in items
         .iter_mut()
+        .filter(|c| c.ready && c.mode == batch::Mode::Replace)
+    {
+        if !live
+            .skills
+            .iter()
+            .any(|s| s.path == c.dst && s.entries.len() == 1 && !s.linked())
+        {
+            c.ready = false;
+            c.info = "原目标已变化或存在新引用".into();
+        }
+    }
+    for c in items
+        .iter_mut()
         .filter(|c| c.ready && c.mode == batch::Mode::Move)
     {
         if !live.skills.iter().any(|s| {

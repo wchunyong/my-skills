@@ -154,6 +154,7 @@ impl Client {
             });
         }
         self.history_ui(ui);
+        self.conflict_ui(ui);
         self.distribute(ui);
         self.compare_ui(ui);
         self.filters(ui);

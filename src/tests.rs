@@ -648,3 +648,35 @@ fn move_rolls_back_on_detach_failure_and_restores() {
     p.targets.push(batch::Target::new(Some(&b), 3));
     assert!(batch::inspect(&p, &roots).iter().all(|c| !c.ready));
 }
+#[test]
+fn save_as_and_replace_undo() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let plan = batch_fixture(&h);
+    let log = h.join("log");
+    let roots = Roots {
+        projects: vec![h.join("B"), h.join("C")],
+        ..Default::default()
+    };
+    let items = batch::inspect(&plan, &roots);
+    let c = items.iter().find(|c| c.info.contains("同名")).unwrap();
+    let mut alternate = c.clone();
+    assert!(conflict::alternate(&mut alternate, "../bad", &roots, &items).is_err());
+    conflict::alternate(&mut alternate, "extra-review", &roots, &items).unwrap();
+    let mut replacement = c.clone();
+    replacement.mode = batch::Mode::Replace;
+    replacement.ready = true;
+    replacement.previous = package::revision(&c.dst).unwrap();
+    let mut records = batch::execute(&log, vec![alternate, replacement], &AtomicBool::default());
+    assert!(records.iter().all(|r| r.state == "成功"), "{records:?}");
+    let new = fs::read_to_string(records[0].item.dst.join("SKILL.md")).unwrap();
+    assert!(new.contains("name: extra-review") && new.contains("代码审查"));
+    let script = c.dst.join("scripts/run.py");
+    fs::write(&script, "edited").unwrap();
+    assert!(history::undo(&log, &mut records[1], &roots, &Catalog::default()).is_err());
+    fs::write(&script, "print('test')").unwrap();
+    for record in &mut records {
+        history::undo(&log, record, &roots, &Catalog::default()).unwrap()
+    }
+    assert_eq!(fs::read_to_string(script).unwrap(), "different");
+}

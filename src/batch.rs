@@ -25,12 +25,14 @@ pub enum Mode {
     Link,
     Convert,
     Move,
+    Replace,
 }
 impl Mode {
     pub fn title(self) -> &'static str {
         match self {
             Self::Copy => "复制",
             Self::Link => "软链接",
+            Self::Replace => "替换",
             Self::Move => "移动",
             Self::Convert => "链接转副本",
         }
@@ -48,6 +50,12 @@ pub struct CopyPlan {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Change {
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub after: String,
+    #[serde(default)]
+    pub previous: String,
     #[serde(default)]
     pub origin: moving::Origin,
     #[serde(default)]
@@ -123,6 +131,9 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
         for t in &plan.targets {
             let mut c = Change {
                 origin: plan.origins.get(src).cloned().unwrap_or_default(),
+                alias: String::new(),
+                after: String::new(),
+                previous: String::new(),
                 mode: plan.mode,
                 src: src.clone(),
                 dst: t.folder.join(name(src)),
@@ -285,7 +296,9 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
     if resolve(&c.base, &c.folder)?.join(c.dst.file_name().unwrap()) != c.dst
         || c.src.canonicalize()? != c.src
         || revision(&c.src)? != c.version
-        || (if c.mode == Mode::Convert {
+        || (if c.mode == Mode::Replace {
+            revision(&c.dst)? != c.previous
+        } else if c.mode == Mode::Convert {
             !links::is_original(c)
         } else {
             c.dst.symlink_metadata().is_ok()
@@ -311,7 +324,19 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
         {
             return Err(io::Error::other("写入期间路径或内容发生变化"));
         }
+        if !c.alias.is_empty() {
+            fs::write(
+                tmp.join("SKILL.md"),
+                conflict::rename_text(&c.src, &c.alias)?,
+            )?;
+            if revision(&tmp)? != c.after {
+                return Err(io::Error::other("另存校验失败"));
+            }
+        }
         save(log, r)?;
+        if c.mode == Mode::Replace {
+            return conflict::replace(log, r, &tmp);
+        }
         if c.mode == Mode::Convert {
             return links::convert(c, &tmp);
         }
