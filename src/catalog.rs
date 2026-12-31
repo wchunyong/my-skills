@@ -152,6 +152,11 @@ pub struct Roots {
     pub ignored: Vec<PathBuf>,
 }
 impl Roots {
+    pub fn intersects(&self, p: &Path) -> bool {
+        self.excluded
+            .iter()
+            .any(|x| p.starts_with(x) || x.starts_with(p))
+    }
     pub fn blocks(&self, p: &Path) -> bool {
         self.excluded.iter().any(|x| p.starts_with(x))
     }
@@ -302,7 +307,7 @@ impl Scan<'_> {
             Ok(x) => x,
             Err(e) => return self.error(p, e),
         };
-        if self.roots.blocks(&real) {
+        if self.roots.intersects(&real) || self.roots.intersects(p) {
             return;
         }
         let entry = Entry {
@@ -358,6 +363,7 @@ impl Scan<'_> {
         let mut stack = vec![root.to_owned()];
         let mut paths = HashSet::new();
         let mut found = false;
+        let mut entries = 0;
         while let Some(dir) = stack.pop() {
             if self.roots.blocks(&dir) {
                 continue;
@@ -393,7 +399,15 @@ impl Scan<'_> {
                     continue;
                 }
             };
-            for x in items.flatten() {
+            for next in items {
+                let x = match next {
+                    Ok(x) => x,
+                    Err(err) => {
+                        self.error(&dir, err);
+                        continue;
+                    }
+                };
+                entries += 1;
                 if self.cancelled() {
                     break;
                 }
@@ -428,7 +442,8 @@ impl Scan<'_> {
                     && p.extension().is_some_and(|e| e == "md")
                 {
                     if !p.is_symlink() {
-                        self.add(&p, a, project)
+                        self.add(&p, a, project);
+                        found = true;
                     }
                     continue;
                 }
@@ -461,8 +476,13 @@ impl Scan<'_> {
                         .contains_key(&p.canonicalize().unwrap_or_default());
                 } else if !p.is_symlink() && matches!(a, 2 | 3 | SHARED) {
                     stack.push(p)
+                } else if a != CUSTOM {
+                    self.error(&p, "未找到 SKILL.md")
                 }
             }
+        }
+        if entries == 0 && project.is_some() && !self.cancelled() && !self.roots.blocks(root) {
+            self.error(root, "技能入口为空")
         }
         found || self.data.skills.len() > before
     }
@@ -726,6 +746,9 @@ pub fn discover(
         {
             s.data.agents.push(i)
         }
+        if roots.blocks(&path) {
+            continue;
+        }
         if let Err(err) = path.try_exists() {
             s.error(&path, err);
         } else if path.is_dir() || path.is_symlink() {
@@ -741,7 +764,7 @@ pub fn discover(
         home.join(".workbuddy-ai/skills"),
         PathBuf::from("/etc/codex/skills"),
     ] {
-        if root.is_dir() {
+        if !roots.blocks(&root) && root.is_dir() {
             s.source(&root, MANAGED, None);
         }
     }
@@ -753,6 +776,9 @@ pub fn discover(
         }
         let mut todo = vec![(root, 0)];
         while let Some((path, d)) = todo.pop() {
+            if roots.blocks(&path) {
+                continue;
+            }
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -784,6 +810,9 @@ pub fn discover(
         s.data.candidates = roots.candidates.clone();
         let mut checked = HashSet::new();
         for p in roots.known.iter().chain(&roots.projects) {
+            if s.cancelled() {
+                break;
+            }
             if !roots.permits(p) || !checked.insert(p) || crate::projects::offline(p) {
                 continue;
             }
@@ -810,7 +839,10 @@ pub fn discover(
                     }
                 }
                 for x in &roots.sources {
-                    if crate::sources::relative_ok(&x.relative) && dir.join(&x.relative).is_dir() {
+                    if crate::sources::relative_ok(&x.relative)
+                        && !roots.blocks(&dir.join(&x.relative))
+                        && dir.join(&x.relative).is_dir()
+                    {
                         s.source(&dir.join(&x.relative), CUSTOM, Some(p));
                     }
                 }
@@ -838,6 +870,9 @@ pub fn discover(
         }
     }
     for p in roots.known.iter().chain(&roots.projects) {
+        if s.cancelled() {
+            break;
+        }
         if !roots.permits(p) {
             continue;
         }
@@ -853,6 +888,9 @@ pub fn discover(
         }
     }
     for (p, project) in &roots.associated {
+        if s.cancelled() {
+            break;
+        }
         if roots.permits(p)
             && project.as_ref().is_none_or(|a| s.data.projects.contains(a))
             && p.canonicalize().is_ok_and(|q| q == *p)
@@ -865,6 +903,9 @@ pub fn discover(
         }
     }
     for (path, a, owner) in std::mem::take(&mut s.deferred) {
+        if roots.blocks(&path) || path.canonicalize().is_ok_and(|p| roots.blocks(&p)) {
+            continue;
+        }
         if path.canonicalize().is_ok_and(|p| s.index.contains_key(&p)) {
             s.add(&path, a, owner.as_deref());
             if let Some(owner) = owner

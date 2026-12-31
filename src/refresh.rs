@@ -104,10 +104,26 @@ impl Client {
             self.recount();
             self.rebuild();
             self.status = format!("缓存 · {} 秒前，正在复查", now().saturating_sub(time));
+        } else if !self.roots.projects.is_empty() && !self.roots.incomplete {
+            // Migrate explicit pre-index projects without repeating an authorized volume walk.
+            let mut initial = self.roots.clone();
+            initial.parents.clear();
+            initial.projects.extend(initial.known.clone());
+            initial.projects.sort();
+            initial.projects.dedup();
+            self.scan_roots(ui, initial);
+            return;
         }
         self.quick(ui, None)
     }
     pub fn monitor(&mut self, ui: &mut Ui) {
+        if ["copy", "conflict", "remove", "undo", "compare", "relink"]
+            .iter()
+            .any(|k| ui.is_dialog_open(k))
+        {
+            ui.request_repaint_after(Duration::from_secs(5));
+            return;
+        }
         if self.scanning || self.copying || self.discovery.incomplete || self.watch.busy {
             return;
         }
