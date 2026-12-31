@@ -1,0 +1,252 @@
+use super::*;
+use cpui::{Context, Offscreen};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+
+fn fixture(root: &Path, path: &str) {
+    let p = root.join(path);
+    fs::create_dir_all(p.join("scripts")).unwrap();
+    fs::write(p.join("SKILL.md"),"---\nname: review\ndescription: 用于项目的代码审查。\n---\n# 代码审查\n\n查看变更。\n\n## 规则\n\n- 先确认范围\n- 提交前检查 **测试** 和 `README.md`\n").unwrap();
+    fs::write(p.join("scripts/run.py"), "print('test')").unwrap();
+}
+#[test]
+fn nested_scopes() {
+    let t = tempdir().unwrap();
+    let h = t.path();
+    fixture(h, ".agents/skills/global");
+    fixture(h, "work/shop/.agents/skills/review");
+    fixture(h, "work/shop/api/.agents/skills/eval");
+    fixture(h, "work/notes/.claude/skills/notes");
+    fixture(h, "work/templates/skills/demo");
+    fs::create_dir(h.join("work/shop/.git")).unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(h.join("work/shop/.claude")).unwrap();
+        std::os::unix::fs::symlink("../.agents/skills", h.join("work/shop/.claude/skills"))
+            .unwrap();
+    }
+    let data = catalog::scan(
+        h,
+        &Roots {
+            parents: vec![h.join("work"), h.join("work/shop")],
+            ..Roots::default()
+        },
+        &AtomicBool::default(),
+    );
+    assert_eq!(data.projects.len(), 2);
+    assert_eq!(data.skills.len(), 4);
+    assert_eq!(
+        data.skills
+            .iter()
+            .filter(|s| s.matches(&Scope::Project(h.join("work/shop"))))
+            .count(),
+        2
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        data.skills.iter().map(|s| s.entries.len()).sum::<usize>(),
+        5
+    );
+}
+#[test]
+fn complete_copy_and_conflict() {
+    let t = tempdir().unwrap();
+    let h = t.path();
+    fixture(h, "src");
+    let s = h.join("src");
+    let d = h.join("dest/review");
+    transfer::copy(&s, h, &d).unwrap();
+    assert!(d.join("scripts/run.py").is_file());
+    fs::write(d.join("SKILL.md"), "local edit").unwrap();
+    assert!(transfer::copy(&s, h, &d).is_err());
+    assert_eq!(
+        fs::read_to_string(d.join("SKILL.md")).unwrap(),
+        "local edit"
+    );
+    assert!(transfer::copy(&s, h, &s.join("scripts/new")).is_err());
+}
+#[cfg(unix)]
+#[test]
+fn block_external_links() {
+    let t = tempdir().unwrap();
+    let h = t.path();
+    fixture(h, "src");
+    let s = h.join("src");
+    let d = h.join("dest");
+    std::os::unix::fs::symlink(h, s.join("outside")).unwrap();
+    assert!(reader::load(&s, &s.join("outside/Cargo.toml")).is_err());
+    assert!(transfer::copy(&s, h, &d).is_err());
+    assert!(!d.exists());
+}
+fn snapshot(target: &Offscreen, out: &str) {
+    let s = target.snapshot();
+    let mut writer = png::Encoder::new(fs::File::create(out).unwrap(), s.width, s.height);
+    writer.set_color(png::ColorType::Rgb);
+    writer.set_depth(png::BitDepth::Eight);
+    let bytes = s
+        .pixels
+        .iter()
+        .flat_map(|n| {
+            let [_, r, g, b] = n.to_be_bytes();
+            [r, g, b]
+        })
+        .collect::<Vec<_>>();
+    writer
+        .write_header()
+        .unwrap()
+        .write_image_data(&bytes)
+        .unwrap();
+}
+#[test]
+#[ignore = "local UI preview"]
+fn preview() {
+    let start = Instant::now();
+    let mut app = Client::new(Roots::default());
+    let mut ctx = Context::new(palette());
+    let mut target = Offscreen::new(1240., 806., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    println!("first frame {:?}", start.elapsed());
+    for _ in 0..200 {
+        ctx.frame(&mut target, &mut app);
+        if app.doc.is_some() && !app.tree.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(3))
+    }
+    ctx.frame(&mut target, &mut app);
+    println!("{} skills {:?}", app.catalog.skills.len(), start.elapsed());
+    snapshot(&target, "target/preview.png");
+}
+
+fn ready(ctx: &mut Context, target: &mut Offscreen, app: &mut Client) {
+    for _ in 0..60 {
+        ctx.frame(target, app);
+        thread::sleep(Duration::from_millis(1))
+    }
+}
+fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut Client, x: f32, y: f32) {
+    ctx.input.pointer = Some((x, y));
+    ctx.input.down = true;
+    ctx.input.pressed = true;
+    ctx.frame(target, app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(target, app);
+    ready(ctx, target, app);
+}
+#[test]
+fn browse_and_drop() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    fixture(&h, ".agents/skills/review");
+    fixture(&h, "work/shop/.claude/skills/other");
+    let roots = Roots {
+        parents: vec![h.join("work")],
+        ..Roots::default()
+    };
+    let mut app = Client::new(roots.clone());
+    app.started = true;
+    app.catalog = catalog::scan(&h, &roots, &app.stop);
+    app.recount();
+    app.rebuild();
+    let mut ctx = Context::new(palette());
+    let mut target = Offscreen::new(1240., 806., 1.).unwrap();
+    ready(&mut ctx, &mut target, &mut app);
+    click(&mut ctx, &mut target, &mut app, 306., 111.);
+    assert_eq!(app.selected, Some(0));
+    assert_eq!(app.rows.len(), 4);
+    assert!(app.doc.is_some());
+    click(&mut ctx, &mut target, &mut app, 314., 179.);
+    assert_eq!(app.rows.len(), 5);
+    click(&mut ctx, &mut target, &mut app, 338., 209.);
+    assert!(app.file.ends_with("run.py"));
+    assert_eq!(app.doc.as_ref().unwrap().text, "print('test')");
+    click(&mut ctx, &mut target, &mut app, 76., 103.);
+    assert_eq!(app.scope, Scope::Global);
+    assert!(app.doc.as_ref().unwrap().text.contains("代码审查"));
+    ctx.input.pointer = Some((300., 111.));
+    ctx.input.down = true;
+    ctx.input.pressed = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pointer = Some((240., 110.));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pointer = Some((80., 103.));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+    ready(&mut ctx, &mut target, &mut app);
+    assert!(app.plan.is_some());
+    assert!(!app.copying);
+}
+
+#[test]
+fn search_1000_skills() {
+    let mut app = Client::new(Roots::default());
+    for i in 0..1000 {
+        let title = format!("skill-{i:04}");
+        app.catalog.skills.push(catalog::Skill {
+            title: title.clone(),
+            path: PathBuf::from(&title),
+            description: String::new(),
+            entries: vec![catalog::Entry {
+                path: PathBuf::from(&title),
+                project: None,
+                agent: 0,
+                linked: false,
+            }],
+            search: format!("{} workflow {title}", "local/skills/".repeat(8)),
+        });
+    }
+    let start = Instant::now();
+    app.recount();
+    for q in ["s", "sk", "ski", "skill-", "skill-09", "skill-0999"] {
+        app.query = q.into();
+        app.rebuild();
+    }
+    assert_eq!(app.rows.len(), 1);
+    println!(
+        "1,000 entries, recount and six filters: {:?}",
+        start.elapsed()
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+#[test]
+fn file_limits() {
+    let t = tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let path = root.join("large.log");
+    fs::write(&path, vec![b'x'; 1024 * 1024]).unwrap();
+    let d = reader::load(&root, &path).unwrap();
+    assert!(d.short);
+    assert_eq!(d.text.len(), 512 * 1024);
+    fs::write(&path, [0, 1, 2]).unwrap();
+    assert!(reader::load(&root, &path).is_err());
+}
+#[test]
+fn custom_system_and_flat_sources() {
+    let h = tempdir().unwrap();
+    let h = h.path();
+    fixture(h, "external/tool");
+    fixture(h, ".codex/skills/.system/readonly");
+    fs::create_dir_all(h.join(".pi/agent/skills")).unwrap();
+    fs::write(h.join(".pi/agent/skills/single.md"), "Skill").unwrap();
+    let mut r = Roots::default();
+    r.sources.push(sources::Source {
+        path: h.join("external"),
+        ..Default::default()
+    });
+    let c = catalog::scan(h, &r, &AtomicBool::default());
+    assert_eq!(c.skills.len(), 3);
+    assert_eq!(
+        c.skills
+            .iter()
+            .filter(|s| s.matches(&Scope::Global))
+            .count(),
+        1
+    );
+    assert!(!sources::relative_ok("../../work"));
+}
