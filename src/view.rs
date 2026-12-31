@@ -145,7 +145,12 @@ impl Client {
                 }
             });
         if let Some(s) = ui.drag_payload::<Vec<PathBuf>>() {
-            let text = format!("复制 {} 项  {}", s.len(), self.batch.hint);
+            let text = format!(
+                "{} {} 项  {}",
+                self.batch.next.unwrap_or_default().title(),
+                s.len(),
+                self.batch.hint
+            );
             ui.drag_preview(|ui| {
                 ui.row().p(8).gap(6).bg(ACTIVE).rounded(6).children(|ui| {
                     ui.icon(I::Package);
@@ -156,6 +161,7 @@ impl Client {
         self.history_ui(ui);
         self.conflict_ui(ui);
         self.remove_ui(ui);
+        self.placement_ui(ui);
         self.distribute(ui);
         self.compare_ui(ui);
         self.filters(ui);
@@ -227,7 +233,26 @@ impl Client {
                         });
                     }
                     for p in self.catalog.projects.clone() {
-                        self.nav(ui, Scope::Project(p))
+                        self.nav(ui, Scope::Project(p.clone()));
+                        if self.batch.expanded.as_ref() == Some(&p)
+                            && !self.catalog.offline.contains(&p)
+                        {
+                            ui.column().w_fill().pl(16).gap(2).children(|ui| {
+                                for dir in self.catalog.locations(&p) {
+                                    let title = if dir == p {
+                                        "项目根目录".into()
+                                    } else {
+                                        dir.strip_prefix(&p).unwrap_or(&dir).display().to_string()
+                                    };
+                                    self.drop_point(ui, &dir, SHARED, title);
+                                    ui.flow().w_fill().gap(2).children(|ui| {
+                                        for a in [0, 1, 2, 3, 4, 5, 6] {
+                                            self.drop_point(ui, &dir, a, AGENTS[a].name.into());
+                                        }
+                                    });
+                                }
+                            });
+                        }
                     }
                 });
             });
@@ -288,6 +313,20 @@ impl Client {
                 .bg(if selected { ACTIVE } else { SIDE })
                 .hover(|v| v.bg(if selected { ACTIVE } else { HOVER }))
                 .children_with_response(|ui| {
+                    if let Scope::Project(p) = &s {
+                        let open = self.batch.expanded.as_ref() == Some(p);
+                        if action(
+                            ui,
+                            if open {
+                                I::ChevronDown
+                            } else {
+                                I::ChevronRight
+                            },
+                            "展开投放目标",
+                        ) {
+                            self.batch.expanded = (!open).then(|| p.clone());
+                        }
+                    }
                     ui.icon(icon)
                         .size(16)
                         .text_color(if selected { t.accent } else { tint });
@@ -496,10 +535,12 @@ impl Client {
                 });
                 return;
             }
+            let jump = self.shortcuts(ui);
             self.multi_bar(ui);
             let mut chosen = None;
             ui.key((&self.scope, &self.query), |ui| {
-                ui.list(self.rows.len())
+                let list = ui
+                    .list(self.rows.len())
                     .row_height(33)
                     .fill()
                     .show(|ui, index| {
@@ -638,6 +679,9 @@ impl Client {
                             chosen = Some(row.clone())
                         }
                     });
+                if let Some(row) = jump {
+                    ui.scroll_to_row(&list, row)
+                }
             });
             match chosen {
                 Some(Row::Skill(i)) => {
