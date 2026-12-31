@@ -18,8 +18,26 @@ impl Target {
         }
     }
 }
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Copy,
+    Link,
+    Convert,
+}
+impl Mode {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Copy => "复制",
+            Self::Link => "软链接",
+            Self::Convert => "链接转副本",
+        }
+    }
+}
 #[derive(Clone, Default)]
 pub struct CopyPlan {
+    pub mode: Mode,
+    pub owned: HashSet<(PathBuf, PathBuf)>,
     pub sources: Vec<PathBuf>,
     pub targets: Vec<Target>,
     pub pick: usize,
@@ -27,6 +45,8 @@ pub struct CopyPlan {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Change {
+    #[serde(default)]
+    pub mode: Mode,
     pub src: PathBuf,
     pub dst: PathBuf,
     pub base: PathBuf,
@@ -97,6 +117,7 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
         let stamp = revision(src).map_err(|e| e.to_string());
         for t in &plan.targets {
             let mut c = Change {
+                mode: plan.mode,
                 src: src.clone(),
                 dst: t.folder.join(name(src)),
                 base: t.base.clone(),
@@ -125,6 +146,21 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 {
                     return Err(io::Error::other("父级链接未指向已知技能目录"));
                 }
+                if plan.mode == Mode::Link
+                    && (!matches!(t.agent, 0..=3 | SHARED)
+                        || src.starts_with(home().join(".codex/plugins"))
+                        || src.starts_with(home().join(".claude/plugins")))
+                {
+                    return Err(io::Error::other("目标不支持链接或原件位于插件缓存"));
+                }
+                if plan.mode == Mode::Convert {
+                    if plan.owned.contains(&(dst.clone(), src.clone()))
+                        && fs::read_link(&dst).as_ref().ok() == Some(src)
+                    {
+                        return Ok((dst, "解除本工具建立的单项链接并保存独立副本".into(), true));
+                    }
+                    return Err(io::Error::other("仅可转换本工具建立且仍指向此原件的链接"));
+                }
                 if dst.canonicalize().as_ref().ok() == Some(src) {
                     return Ok((dst, "已关联".into(), false));
                 }
@@ -148,7 +184,9 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 }
                 Ok((
                     dst,
-                    if physical.is_dir() {
+                    if plan.mode == Mode::Link {
+                        "新增单项软链接 · 共用原件"
+                    } else if physical.is_dir() {
                         "新增副本"
                     } else {
                         "新建技能目录并复制"
@@ -213,9 +251,16 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
     if resolve(&c.base, &c.folder)?.join(c.dst.file_name().unwrap()) != c.dst
         || c.src.canonicalize()? != c.src
         || revision(&c.src)? != c.version
-        || c.dst.symlink_metadata().is_ok()
+        || (if c.mode == Mode::Convert {
+            !links::is_original(c)
+        } else {
+            c.dst.symlink_metadata().is_ok()
+        })
     {
         return Err(io::Error::other("预览后路径或内容改变，请重新检查"));
+    }
+    if c.mode == Mode::Link {
+        return links::install(log, r);
     }
     let tmp = stage(c, &r.id);
     transfer::copy(&c.src, &c.base, &tmp)?;
@@ -227,6 +272,9 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
             return Err(io::Error::other("写入期间路径或内容发生变化"));
         }
         save(log, r)?;
+        if c.mode == Mode::Convert {
+            return links::convert(c, &tmp);
+        }
         claim(&tmp, &c.dst)
     })();
     if result.is_err() {

@@ -557,3 +557,43 @@ fn persisted_batch_undo_protects_edits_and_references() {
     assert_eq!(fs::read_dir(h.join("B/.agents/skills")).unwrap().count(), 1);
     assert_eq!(fs::read_dir(h.join("C/.agents/skills")).unwrap().count(), 1);
 }
+#[cfg(unix)]
+#[test]
+fn link_convert_and_undo() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let src = h.join("A/.agents/skills/x");
+    let dst = h.join("B/.claude/skills/x");
+    fixture(&h, "A/.agents/skills/x");
+    fs::create_dir(h.join("B")).unwrap();
+    let roots = Roots {
+        projects: vec![h.join("B"), h.join("A")],
+        ..Default::default()
+    };
+    let log = h.join("log");
+    let run = |p: &CopyPlan| {
+        batch::execute(&log, batch::inspect(p, &roots), &AtomicBool::default()).remove(0)
+    };
+    let mut plan = CopyPlan {
+        mode: batch::Mode::Link,
+        sources: vec![src.clone()],
+        targets: vec![batch::Target::new(Some(&h.join("B")), 1)],
+        ..Default::default()
+    };
+    let mut link = run(&plan);
+    assert_eq!(link.state, "成功");
+    assert!(dst.is_symlink());
+    let scan = || catalog::scan(&h, &roots, &AtomicBool::default());
+    assert_eq!(scan().skills[0].entries.len(), 2);
+    plan.mode = batch::Mode::Convert;
+    assert!(!run(&plan).item.ready);
+    plan.owned.insert((dst.clone(), src.clone()));
+    let mut convert = run(&plan);
+    assert_eq!(convert.state, "成功");
+    assert!(!dst.is_symlink());
+    history::undo(&log, &mut convert, &roots, &scan()).unwrap();
+    assert!(dst.is_symlink());
+    history::undo(&log, &mut link, &roots, &scan()).unwrap();
+    assert!(src.is_dir());
+    assert!(!dst.is_symlink());
+}

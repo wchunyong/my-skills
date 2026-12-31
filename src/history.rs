@@ -89,6 +89,17 @@ pub fn check_undo(r: &Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
 pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
     check_undo(r, roots, data)?;
     let c = &r.item;
+    if c.mode == batch::Mode::Link {
+        return links::undo_link(log, r);
+    }
+    if c.mode == batch::Mode::Convert
+        && (!c.src.join("SKILL.md").is_file()
+            || c.src.canonicalize()? != c.src
+            || roots.blocks(&c.src)
+            || !data.skills.iter().any(|s| s.path == c.src))
+    {
+        return Err(io::Error::other("原件不再可用或未获授权，保留独立副本"));
+    }
     let hold = stage(c, &r.id);
     let path = if c.dst.symlink_metadata().is_ok() {
         &c.dst
@@ -108,6 +119,12 @@ pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Re
     if revision(&hold)? != c.version {
         let _ = claim(&hold, &c.dst);
         return Err(io::Error::other("检测到并发编辑，撤销已暂停"));
+    }
+    if c.mode == batch::Mode::Convert
+        && let Err(e) = links::create(&c.src, &c.dst)
+    {
+        let _ = claim(&hold, &c.dst);
+        return Err(e);
     }
     fs::remove_dir_all(&hold)?;
     r.state = "已撤销".into();

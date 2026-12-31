@@ -54,7 +54,15 @@ impl Client {
     }
     pub fn begin(&mut self, ui: &mut Ui, sources: Vec<PathBuf>, target: Option<Target>) {
         let agent = target.as_ref().map_or(SHARED, |t| t.agent);
+        let owned = self
+            .history
+            .rows
+            .iter()
+            .filter(|r| r.state == "成功" && r.item.mode == batch::Mode::Link)
+            .map(|r| (r.item.dst.clone(), r.item.src.clone()))
+            .collect();
         self.plan = Some(CopyPlan {
+            owned,
             sources,
             targets: target.into_iter().collect(),
             agent,
@@ -136,6 +144,11 @@ impl Client {
             }
             for s in &self.roots.sources{if s.writable{places.push((places.len(),format!("{} · {}",s.label,brief(&s.path))));locations.push((Some(s.path.clone()),true))}}
             let mut changed=false;
+            let old=plan.mode;
+            ui.segmented(&mut plan.mode).small().children(|g|{
+                g.item(batch::Mode::Copy,"独立复制");g.item(batch::Mode::Link,"建立软链接");g.item(batch::Mode::Convert,"链接转副本");
+            });
+            changed|=old!=plan.mode;
             let agents=[SHARED,0,1,2,3,4,5,6].map(|i|(i,AGENTS[i].name));
             ui.row().w_fill().gap(6).children(|ui|{
                 ui.select(&mut plan.pick,&places).w_fill();
@@ -155,7 +168,11 @@ impl Client {
                 }
             });});
             if let Some(i)=remove{plan.targets.remove(i);changed=true}
-            ui.text("独立副本保留原件。共享目录可能被多个 Agent 读取。分发到全局前请检查私有资料和项目路径。").muted().w_fill();
+            ui.text(match plan.mode{
+                batch::Mode::Link=>"修改原件会影响全部引用者。原件被移动、分支切换或换电脑后链接可能失效。",
+                batch::Mode::Convert=>"选择原链接所在的目标目录。转换后副本独立维护，原件保留。",
+                _=>"独立副本保留原件。共享目录可能被多个 Agent 读取。分发到全局前请检查私有资料和项目路径。"
+            }).muted().w_fill();
             if changed{self.prepare(ui);return}
             let Some(items)=&self.batch.preview else{ui.text("正在检查完整包和实际路径…");return};
             let ready=items.iter().filter(|c|c.ready).count();
@@ -167,9 +184,9 @@ impl Client {
                     ui.text(&item.info).muted().w_fill();ui.separator();
                 }
             });});
-            ui.row().w_fill().gap(8).justify_end().children(|ui|{
+            let mode=plan.mode;ui.row().w_fill().gap(8).justify_end().children(|ui|{
                 if ui.button("取消").ghost().clicked(){ui.close_dialog("copy")}
-                if ui.button("只复制无冲突项").primary().disabled(ready==0||self.copying).clicked(){
+                if ui.button(format!("确认{} {ready} 项",mode.title())).primary().disabled(ready==0||self.copying).clicked(){
                     let items=self.batch.preview.take().unwrap();
                     self.copying=true;self.batch.cancel=Arc::default();let cancel=self.batch.cancel.clone();
                     self.task(ui).spawn(move||Update::Finished(batch::execute(&batch::journal(),items,&cancel)));

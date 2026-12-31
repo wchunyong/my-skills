@@ -241,6 +241,7 @@ pub struct Catalog {
     pub issues: Vec<String>,
 }
 struct Scan<'a> {
+    deferred: Vec<(PathBuf, usize, Option<PathBuf>)>,
     paused: &'a AtomicBool,
     progress: &'a mut dyn FnMut(String, Option<Catalog>),
     last: std::time::Instant,
@@ -418,7 +419,7 @@ impl Scan<'_> {
                             && !self.index.contains_key(&real)
                     })
                 {
-                    self.error(&p, "链接指向未授权目录，请添加自定义来源");
+                    self.deferred.push((p, a, None));
                     continue;
                 }
                 if let Some(project) = boundary.as_ref()
@@ -426,7 +427,8 @@ impl Scan<'_> {
                     && p.canonicalize()
                         .is_ok_and(|t| !t.starts_with(project) && !self.index.contains_key(&t))
                 {
-                    self.error(&p, "链接指向未收录的项目外目录");
+                    self.deferred
+                        .push((p, a, project.as_path().to_owned().into()));
                     continue;
                 }
                 if p.join("SKILL.md").is_file() {
@@ -655,6 +657,7 @@ pub fn discover(
     #[cfg(target_os = "macos")]
     global.push(PathBuf::from("/private/etc/codex/skills"));
     let mut s = Scan {
+        deferred: vec![],
         paused,
         progress,
         last: std::time::Instant::now(),
@@ -831,6 +834,18 @@ pub fn discover(
             if !s.data.agents.contains(&CUSTOM) {
                 s.data.agents.push(CUSTOM)
             }
+        }
+    }
+    for (path, a, owner) in std::mem::take(&mut s.deferred) {
+        if path.canonicalize().is_ok_and(|p| s.index.contains_key(&p)) {
+            s.add(&path, a, owner.as_deref());
+            if let Some(owner) = owner
+                && !s.data.projects.contains(&owner)
+            {
+                s.data.projects.push(owner)
+            }
+        } else {
+            s.error(&path, "链接指向未授权位置，请添加来源")
         }
     }
     s.data
