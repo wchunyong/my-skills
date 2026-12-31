@@ -1,0 +1,408 @@
+mod catalog;
+mod reader;
+mod sources;
+mod transfer;
+mod view;
+use catalog::{Catalog, Roots, Scope, brief, home, name};
+use cpui::{App, Appearance, Color, Options, Theme, Ui, Waker};
+use reader::{Document, FileRow};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+};
+
+enum Update {
+    Sample(PathBuf, String),
+    Scan(u64, Catalog),
+    Tree(u64, PathBuf, Result<Vec<FileRow>, String>),
+    File(u64, Result<Document, String>),
+    Copied(Result<PathBuf, String>),
+}
+struct Task {
+    tx: Sender<Update>,
+    wake: Waker,
+}
+impl Task {
+    fn spawn(&self, f: impl FnOnce() -> Update + Send + 'static) {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        thread::spawn(move || {
+            if tx.send(f()).is_ok() {
+                wake.wake()
+            }
+        });
+    }
+}
+#[derive(Clone)]
+enum Row {
+    Skill(usize),
+    File(FileRow, usize),
+}
+struct CopyPlan {
+    source: PathBuf,
+    project: Option<PathBuf>,
+    agent: usize,
+}
+struct Client {
+    sample: String,
+    extra: sources::Source,
+    roots: Roots,
+    catalog: Catalog,
+    scope: Scope,
+    query: String,
+    rows: Vec<Row>,
+    counts: HashMap<Scope, usize>,
+    selected: Option<usize>,
+    file: PathBuf,
+    tree: HashMap<PathBuf, Vec<FileRow>>,
+    expanded: HashSet<PathBuf>,
+    doc: Option<Document>,
+    error: String,
+    raw: bool,
+    loading: bool,
+    scanning: bool,
+    status: String,
+    left: f32,
+    middle: f32,
+    started: bool,
+    scan_id: u64,
+    tree_id: u64,
+    file_id: u64,
+    stop: Arc<AtomicBool>,
+    rx: Receiver<Update>,
+    tx: Sender<Update>,
+    plan: Option<CopyPlan>,
+    copying: bool,
+}
+impl Client {
+    fn new(roots: Roots) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            sample: String::new(),
+            extra: Default::default(),
+            roots,
+            catalog: Catalog::default(),
+            scope: Scope::All,
+            query: String::new(),
+            rows: vec![],
+            counts: HashMap::new(),
+            selected: None,
+            file: PathBuf::new(),
+            tree: HashMap::new(),
+            expanded: HashSet::new(),
+            doc: None,
+            error: String::new(),
+            raw: false,
+            loading: false,
+            scanning: false,
+            status: String::new(),
+            started: false,
+            left: 222.,
+            middle: 317.,
+            scan_id: 0,
+            tree_id: 0,
+            file_id: 0,
+            stop: Arc::default(),
+            tx,
+            rx,
+            plan: None,
+            copying: false,
+        }
+    }
+    fn task(&self, ui: &Ui) -> Task {
+        Task {
+            tx: self.tx.clone(),
+            wake: ui.waker(),
+        }
+    }
+    fn rescan(&mut self, ui: &Ui) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop = Arc::default();
+        self.scan_id += 1;
+        let id = self.scan_id;
+        let stop = self.stop.clone();
+        let roots = self.roots.clone();
+        self.scanning = true;
+        self.task(ui)
+            .spawn(move || Update::Scan(id, catalog::scan(&home(), &roots, &stop)));
+    }
+    fn projects(&mut self, ui: &Ui, p: PathBuf, parent: bool) {
+        let Ok(p) = p.canonicalize() else {
+            self.status = "目录不可访问".into();
+            return;
+        };
+        if !p.is_dir() || (!parent && p == home()) {
+            self.status = "请选择独立的项目文件夹".into();
+            return;
+        }
+        self.roots.ignored.retain(|i| i != &p);
+        let list = if parent {
+            &mut self.roots.parents
+        } else {
+            &mut self.roots.projects
+        };
+        if !list.contains(&p) {
+            list.push(p.clone())
+        }
+        self.status = if parent {
+            format!("扫描范围  {}", brief(&p))
+        } else {
+            self.scope = Scope::Project(p);
+            self.query.clear();
+            self.clear();
+            self.rebuild();
+            "项目已添加".into()
+        };
+        self.persist(ui);
+    }
+    fn persist(&mut self, ui: &Ui) {
+        if let Err(e) = self.roots.save() {
+            self.status = format!("无法保存项目列表 · {e}")
+        }
+        self.rescan(ui)
+    }
+    fn clear(&mut self) {
+        self.file_id += 1;
+        self.tree_id += 1;
+        self.selected = None;
+        self.doc = None;
+        self.file.clear();
+        self.expanded.clear();
+        self.tree.clear();
+        self.error.clear();
+        self.loading = false;
+        self.raw = false
+    }
+    fn load(&mut self, ui: &Ui, p: PathBuf) {
+        self.file = p.clone();
+        self.file_id += 1;
+        let id = self.file_id;
+        self.error.clear();
+        self.raw = false;
+        self.doc = None;
+        self.loading = true;
+        let root = self.catalog.skills[self.selected.unwrap()].path.clone();
+        self.task(ui)
+            .spawn(move || Update::File(id, reader::load(&root, &p).map_err(|e| e.to_string())));
+    }
+    fn expand(&mut self, ui: &Ui, p: PathBuf) {
+        if !self.expanded.remove(&p) {
+            self.expanded.insert(p.clone());
+            if !self.tree.contains_key(&p) {
+                let id = self.tree_id;
+                let root = self.catalog.skills[self.selected.unwrap()].path.clone();
+                self.task(ui).spawn(move || {
+                    let rows = reader::children(&root, &p).map_err(|e| e.to_string());
+                    Update::Tree(id, p, rows)
+                });
+            }
+        }
+        self.rebuild()
+    }
+    fn select(&mut self, ui: &Ui, i: usize, toggle: bool) {
+        let p = self.catalog.skills[i].path.clone();
+        if self.selected == Some(i) && toggle && !p.is_file() {
+            self.expand(ui, p.clone());
+            if self.file != p.join("SKILL.md") {
+                self.load(ui, p.join("SKILL.md"))
+            }
+            return;
+        }
+        self.clear();
+        self.selected = Some(i);
+        if p.is_file() {
+            self.load(ui, p)
+        } else {
+            self.expand(ui, p.clone());
+            self.load(ui, p.join("SKILL.md"));
+        }
+    }
+    fn filter(&mut self, ui: &Ui) {
+        self.rebuild();
+        if self
+            .selected
+            .is_none_or(|i| !self.rows.iter().any(|r| matches!(r,Row::Skill(j) if i==*j)))
+        {
+            self.clear();
+            if let Some(Row::Skill(i)) = self.rows.first() {
+                self.select(ui, *i, false)
+            }
+        }
+    }
+    fn switch(&mut self, ui: &Ui, s: Scope) {
+        self.scope = s;
+        self.clear();
+        self.query.clear();
+        self.status.clear();
+        self.filter(ui)
+    }
+    fn branches(&mut self, root: &Path, depth: usize) {
+        if !self.expanded.contains(root) {
+            return;
+        }
+        if let Some(files) = self.tree.get(root).cloned() {
+            for file in files {
+                let p = file.path.clone();
+                self.rows.push(Row::File(file, depth));
+                self.branches(&p, depth + 1)
+            }
+        }
+    }
+    fn rebuild(&mut self) {
+        self.rows.clear();
+        let query = self.query.trim().to_lowercase();
+        for i in 0..self.catalog.skills.len() {
+            let s = &self.catalog.skills[i];
+            if !s.matches(&self.scope) || !s.search.contains(&query) {
+                continue;
+            }
+            self.rows.push(Row::Skill(i));
+            if Some(i) == self.selected {
+                let p = s.path.clone();
+                self.branches(&p, 1)
+            }
+        }
+    }
+    fn recount(&mut self) {
+        self.counts.clear();
+        for s in &self.catalog.skills {
+            let mut scopes = HashSet::from([Scope::All]);
+            if s.linked() {
+                scopes.insert(Scope::Links);
+            }
+            for e in &s.entries {
+                if let Some(p) = &e.project {
+                    scopes.insert(Scope::Project(p.clone()));
+                } else if e.agent < catalog::MANAGED {
+                    scopes.insert(Scope::Global);
+                }
+            }
+            for i in &self.catalog.agents {
+                let a = Scope::Agent(*i);
+                if s.matches(&a) {
+                    scopes.insert(a);
+                }
+            }
+            for scope in scopes {
+                *self.counts.entry(scope).or_default() += 1
+            }
+        }
+        self.counts.insert(Scope::Issues, self.catalog.issues.len());
+    }
+    fn poll(&mut self, ui: &Ui) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Update::Sample(p, msg) if p == self.extra.path => self.sample = msg,
+                Update::Scan(id, data) if id == self.scan_id => {
+                    self.scanning = false;
+                    if self.stop.load(Ordering::Relaxed) {
+                        self.status = "已停止扫描，保留原清单".into();
+                        continue;
+                    }
+                    let old = self.selected.map(|i| self.catalog.skills[i].path.clone());
+                    let file = self.file.clone();
+                    let open = self.expanded.clone();
+                    let raw = self.raw;
+                    self.clear();
+                    self.catalog = data;
+                    self.recount();
+                    if let Scope::Project(p) = &self.scope
+                        && !self.catalog.projects.contains(p)
+                    {
+                        self.scope = Scope::All
+                    }
+                    self.rebuild();
+                    if let Some(i) = self.rows.iter().find_map(|r| match r {
+                        Row::Skill(i) if old.as_ref() == Some(&self.catalog.skills[*i].path) => {
+                            Some(*i)
+                        }
+                        _ => None,
+                    }) {
+                        self.select(ui, i, false);
+                        for p in open {
+                            if !self.expanded.contains(&p) {
+                                self.expand(ui, p)
+                            }
+                        }
+                        if file != self.file {
+                            self.load(ui, file)
+                        }
+                        self.raw = raw
+                    } else {
+                        self.filter(ui)
+                    }
+                }
+                Update::Tree(id, p, rows) if id == self.tree_id => match rows {
+                    Ok(rows) => {
+                        self.tree.insert(p, rows);
+                        self.rebuild()
+                    }
+                    Err(e) => {
+                        self.status = e;
+                        self.expanded.remove(&p);
+                    }
+                },
+                Update::File(id, result) if id == self.file_id => {
+                    self.loading = false;
+                    match result {
+                        Ok(doc) => self.doc = Some(doc),
+                        Err(e) => self.error = e,
+                    }
+                }
+                Update::Copied(result) => {
+                    self.copying = false;
+                    match result {
+                        Ok(p) => {
+                            self.status = format!("已复制到 {}", brief(&p));
+                            self.rescan(ui)
+                        }
+                        Err(e) => self.status = format!("未复制 · {e}"),
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+fn palette() -> Theme {
+    let mut t = Theme::dark().with_font_size(13);
+    t.background = Color::hex(0x1c1e23);
+    t.surface = Color::hex(0x24272d);
+    t.muted = Color::hex(0x252930);
+    t.foreground = Color::hex(0xe4e7ee);
+    t.muted_foreground = Color::hex(0x959fad);
+    t.border = Color::hex(0x333740);
+    t.accent = Color::hex(0x8cbaff);
+    t.ring = t.accent;
+    t.accent_foreground = Color::hex(0x132440);
+    t.accent_hover = Color::hex(0xa0c6ff);
+    t
+}
+impl App for Client {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.started {
+            self.started = true;
+            self.rescan(ui)
+        }
+        self.poll(ui);
+        self.draw(ui)
+    }
+}
+fn main() -> Result<(), cpui::Error> {
+    let opts = Options::new("My Skills")
+        .app_id("com.wcy.my-skills")
+        .size(1240, 806)
+        .min_size(930, 580)
+        .centered()
+        .appearance(Appearance::Dark)
+        .theme(palette());
+    cpui::run(opts, Client::new(Roots::load()))
+}
+#[cfg(test)]
+mod tests;

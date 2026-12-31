@@ -1,0 +1,767 @@
+use super::*;
+use catalog::{AGENTS, SHARED, destination};
+use cpui::{FileDialog, IconName as I, Shortcut};
+use std::process::Command;
+const SIDE: Color = Color::hex(0x17191e);
+const LIST: Color = Color::hex(0x191b20);
+const ACTIVE: Color = Color::hex(0x283c58);
+const HOVER: Color = Color::hex(0x262b34);
+const GOLD: Color = Color::hex(0xebbd82);
+const GREEN: Color = Color::hex(0x75c9b0);
+fn action(ui: &mut Ui, icon: I, label: &str) -> bool {
+    let r = ui
+        .button(label)
+        .icon(icon)
+        .icon_only()
+        .small()
+        .ghost()
+        .response();
+    ui.tooltip(&r, label);
+    r.clicked()
+}
+fn label(ui: &mut Ui, text: &str) {
+    ui.text(text).text_size(12).font_semibold().muted();
+}
+fn locate(p: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg("-R").arg(p).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer")
+        .arg(format!("/select,{}", p.display()))
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open")
+        .arg(p.parent().unwrap_or(p))
+        .spawn();
+}
+fn agent_icon(i: usize) -> (I, Color) {
+    let (icon, c) = match i {
+        0 => (I::Terminal, 0x92baff),
+        1 => (I::Sparkle, 0xef9972),
+        2 => (I::Code, 0xc7cdd9),
+        3 => (I::Cpu, 0xd8adf5),
+        4 => (I::Sparkle, 0x83c3f9),
+        5 => (I::Braces, 0x72cec4),
+        6 => (I::Cpu, 0x84a9ff),
+        7 => (I::Package, 0xfdad77),
+        8 => (I::Zap, 0xf3867b),
+        SHARED => (I::Layers, 0x78cbb7),
+        _ => (I::Terminal, 0xb7c5da),
+    };
+    (icon, Color::hex(c))
+}
+impl Client {
+    pub(super) fn draw(&mut self, ui: &mut Ui) {
+        if let Some([p]) = ui.file_dialog_result("project") {
+            self.projects(ui, p.clone(), false)
+        }
+        if let Some([p]) = ui.file_dialog_result("parent") {
+            self.projects(ui, p.clone(), true)
+        }
+        if ui.shortcut_pressed(Shortcut::command('r')) {
+            self.rescan(ui)
+        }
+        let (mut l, mut m) = (self.left, self.middle);
+        ui.resizable(&mut l)
+            .min(174)
+            .max(350)
+            .min_rest(650)
+            .first(|ui| self.sidebar(ui))
+            .second(|ui| {
+                ui.resizable(&mut m)
+                    .min(240)
+                    .max(540)
+                    .min_rest(370)
+                    .first(|ui| self.list(ui))
+                    .second(|ui| self.detail(ui));
+            });
+        self.left = l;
+        self.middle = m;
+        ui.row()
+            .h(29)
+            .w_fill()
+            .bg(SIDE)
+            .gap(9)
+            .px(13)
+            .children(|ui| {
+                let t = ui.theme();
+                ui.icon(if self.scanning { I::Refresh } else { I::Layers })
+                    .size(13)
+                    .text_color(if self.scanning { GOLD } else { GREEN });
+                ui.text(format!(
+                    "{} 个技能   /   {} 个项目",
+                    self.catalog.skills.len(),
+                    self.catalog.projects.len()
+                ))
+                .muted()
+                .text_size(12);
+                if self.scanning {
+                    ui.text("正在扫描…").text_size(12);
+                    if ui.button("停止").small().ghost().clicked() {
+                        self.stop.store(true, Ordering::Relaxed)
+                    }
+                } else if self.copying {
+                    ui.text("正在复制…");
+                }
+                let note = if !self.status.is_empty() {
+                    self.status.clone()
+                } else {
+                    brief(&self.file)
+                };
+                let r = ui
+                    .text(&note)
+                    .w_fill()
+                    .truncate_middle()
+                    .text_size(12)
+                    .text_color(t.muted_foreground)
+                    .response();
+                ui.tooltip(&r, &note);
+                if !self.status.is_empty() && action(ui, I::Close, "关闭提示") {
+                    self.status.clear()
+                }
+                if let Some(d) = &self.doc {
+                    ui.text(if d.size < 1024 {
+                        format!("{} B", d.size)
+                    } else {
+                        format!("{:.1} KB", d.size as f32 / 1024.)
+                    })
+                    .text_size(12)
+                    .muted();
+                }
+            });
+        if let Some(s) = ui.drag_payload::<PathBuf>() {
+            let text = name(s);
+            ui.drag_preview(|ui| {
+                ui.row().p(8).gap(6).bg(ACTIVE).rounded(6).children(|ui| {
+                    ui.icon(I::Package);
+                    ui.text(text);
+                });
+            });
+        }
+        self.sources_ui(ui);
+        self.dialogs(ui)
+    }
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.column().fill().bg(SIDE).children(|ui| {
+            ui.row().w_fill().h(54).px(16).gap(10).children(|ui| {
+                let t = ui.theme();
+                ui.icon(I::Layers).size(23).text_color(t.accent);
+                ui.text("My Skills").font_bold().text_size(17);
+                ui.spacer();
+                if action(ui, I::Refresh, "刷新清单  ⌘R") {
+                    self.rescan(ui)
+                }
+            });
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().px(9).gap(2).children(|ui| {
+                    self.nav(ui, Scope::All);
+                    self.nav(ui, Scope::Global);
+                    self.nav(ui, Scope::Links);
+                    if !self.catalog.issues.is_empty() {
+                        self.nav(ui, Scope::Issues)
+                    }
+                    ui.row()
+                        .px(10)
+                        .h(40)
+                        .pt(9)
+                        .children(|ui| label(ui, "全局 Agent"));
+                    for &i in &self.catalog.agents.clone() {
+                        self.nav(ui, Scope::Agent(i))
+                    }
+                    ui.row().w_fill().h(42).pl(10).pr(5).pt(8).children(|ui| {
+                        label(ui, "项目");
+                        ui.spacer();
+                        if action(ui, I::Plus, "添加单个项目") {
+                            ui.show_file_dialog(
+                                "project",
+                                FileDialog::open_folder().title("添加项目"),
+                            )
+                        }
+                    });
+                    if self.catalog.projects.is_empty() {
+                        ui.column().w_fill().px(10).py(4).children(|ui| {
+                            ui.text("选择项目，或扫描包含多个项目的文件夹。")
+                                .w_fill()
+                                .muted()
+                                .line_height(19)
+                                .text_size(12);
+                        });
+                    }
+                    for p in self.catalog.projects.clone() {
+                        self.nav(ui, Scope::Project(p))
+                    }
+                });
+            });
+            ui.column().w_fill().p(12).gap(8).children(|ui| {
+                if ui
+                    .button("扫描项目目录")
+                    .icon(I::FolderPlus)
+                    .w_fill()
+                    .outline()
+                    .clicked()
+                {
+                    ui.show_file_dialog(
+                        "parent",
+                        FileDialog::open_folder().title("选择要递归扫描的父目录"),
+                    )
+                }
+                if ui.button("管理扫描范围").ghost().small().w_fill().clicked() {
+                    ui.open_dialog("roots")
+                }
+            });
+        });
+    }
+    fn nav(&mut self, ui: &mut Ui, s: Scope) {
+        let t = ui.theme();
+        let selected = s == self.scope;
+        let (icon, tint) = match &s {
+            Scope::All => (I::Layers, t.foreground),
+            Scope::Global => (I::Globe, t.foreground),
+            Scope::Links => (I::Link, t.foreground),
+            Scope::Issues => (I::Alert, GOLD),
+            Scope::Agent(i) => agent_icon(*i),
+            Scope::Project(_) => (I::Folder, GOLD),
+        };
+        let count = self.counts.get(&s).copied().unwrap_or(0);
+        ui.key(&s, |ui| {
+            let (_, r) = ui
+                .row()
+                .w_fill()
+                .h(33)
+                .px(10)
+                .gap(10)
+                .rounded(6)
+                .bg(if selected { ACTIVE } else { SIDE })
+                .hover(|v| v.bg(if selected { ACTIVE } else { HOVER }))
+                .children_with_response(|ui| {
+                    ui.icon(icon)
+                        .size(16)
+                        .text_color(if selected { t.accent } else { tint });
+                    ui.text(s.label())
+                        .w_fill()
+                        .truncate()
+                        .text_color(if selected { t.accent } else { t.foreground });
+                    ui.text(count).text_size(12).muted().tabular_nums(true);
+                });
+            if r.clicked() {
+                self.switch(ui, s.clone())
+            }
+            if let Scope::Project(p) = &s {
+                ui.tooltip(&r, brief(p));
+            } else if let Scope::Agent(i) = &s {
+                let info = match *i {
+                    catalog::MANAGED => "只读 · 系统或插件来源".into(),
+                    catalog::CUSTOM => "用户添加的来源".into(),
+                    SHARED => "多个客户端可能读取 ~/.agents/skills".into(),
+                    _ => format!(
+                        "~/{} · {} · 含兼容来源",
+                        AGENTS[*i].global,
+                        if self.catalog.detected.contains(i) {
+                            "找到客户端命令"
+                        } else {
+                            "仅检测到目录"
+                        }
+                    ),
+                };
+                ui.tooltip(&r, info);
+            }
+            if !self.copying
+                && matches!(
+                    s,
+                    Scope::Global | Scope::Project(_) | Scope::Agent(0..=6) | Scope::Agent(SHARED)
+                )
+                && let Some(source) = ui.drop_target::<PathBuf>(&r).drop()
+            {
+                let agent = if let Scope::Agent(i) = s { i } else { SHARED };
+                let project = if let Scope::Project(ref p) = s {
+                    Some(p.clone())
+                } else {
+                    None
+                };
+                self.plan = Some(CopyPlan {
+                    source,
+                    project,
+                    agent,
+                });
+                ui.open_dialog("copy");
+            }
+        });
+    }
+    fn list(&mut self, ui: &mut Ui) {
+        let t = ui.theme();
+        ui.column().fill().bg(LIST).children(|ui| {
+            ui.row().w_fill().px(16).gap(9).h(54).children(|ui| {
+                ui.text(self.scope.label())
+                    .text_size(15)
+                    .font_semibold()
+                    .truncate()
+                    .w_fill();
+                if matches!(self.scope, Scope::Project(_))
+                    && action(ui, I::MinusCircle, "从列表移出项目")
+                {
+                    ui.open_dialog("forget")
+                }
+                if action(ui, I::Shrink, "折叠文件树") {
+                    self.expanded.clear();
+                    self.rebuild()
+                }
+            });
+            if self.scope == Scope::Issues {
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().px(16).gap(15).children(|ui| {
+                        for s in &self.catalog.issues {
+                            ui.text(s).w_fill().selectable().line_height(21);
+                        }
+                    });
+                });
+                return;
+            }
+            ui.row().w_fill().px(12).pb(10).children(|ui| {
+                let r = ui
+                    .text_input(&mut self.query)
+                    .icon(I::Search)
+                    .w_fill()
+                    .placeholder("搜索技能、描述或路径")
+                    .response();
+                if ui.shortcut_pressed(Shortcut::command('f')) {
+                    ui.focus(&r)
+                }
+                if r.changed() {
+                    self.filter(ui)
+                }
+                if !self.query.is_empty() && action(ui, I::Close, "清空搜索") {
+                    self.query.clear();
+                    self.filter(ui)
+                }
+            });
+            if self.rows.is_empty() {
+                ui.column().fill().px(16).py(18).children(|ui| {
+                    ui.text(if self.scanning {
+                        "正在读取技能…"
+                    } else if !self.query.is_empty() {
+                        "没有匹配项，试试其他关键词"
+                    } else {
+                        "此位置暂无技能"
+                    })
+                    .muted()
+                    .w_fill();
+                });
+                return;
+            }
+            let mut chosen = None;
+            ui.key((&self.scope, &self.query), |ui| {
+                ui.list(self.rows.len())
+                    .row_height(33)
+                    .fill()
+                    .show(|ui, index| {
+                        let row = &self.rows[index];
+                        let (title, path, depth, icon, color, selected, linked, arrow) = match row {
+                            Row::Skill(i) => {
+                                let s = &self.catalog.skills[*i];
+                                let open = self.expanded.contains(&s.path);
+                                (
+                                    s.title.clone(),
+                                    &s.path,
+                                    0,
+                                    if open { I::FolderOpen } else { I::Folder },
+                                    if open { t.accent } else { GOLD },
+                                    self.selected == Some(*i),
+                                    s.linked(),
+                                    true,
+                                )
+                            }
+                            Row::File(f, depth) => {
+                                let (ic, c) = if f.dir {
+                                    (
+                                        if self.expanded.contains(&f.path) {
+                                            I::FolderOpen
+                                        } else {
+                                            I::Folder
+                                        },
+                                        GOLD,
+                                    )
+                                } else {
+                                    match f.path.extension().and_then(|v| v.to_str()).unwrap_or("")
+                                    {
+                                        "md" | "markdown" => (I::FileText, t.accent),
+                                        "jpg" | "jpeg" | "png" => (I::FileImage, GREEN),
+                                        "py" | "js" | "sh" | "ts" | "rs" => (I::FileCode, GREEN),
+                                        "yaml" | "json" | "toml" => (I::Braces, GOLD),
+                                        _ => (I::File, t.muted_foreground),
+                                    }
+                                };
+                                (
+                                    name(&f.path),
+                                    &f.path,
+                                    *depth,
+                                    ic,
+                                    c,
+                                    self.file == f.path,
+                                    f.link,
+                                    f.dir,
+                                )
+                            }
+                        };
+                        let bg = if selected {
+                            if depth == 0 {
+                                Color::hex(0x222e3e)
+                            } else {
+                                ACTIVE
+                            }
+                        } else {
+                            LIST
+                        };
+                        let (_, r) = ui
+                            .row()
+                            .fill()
+                            .mx(7)
+                            .my(1)
+                            .pl(8 + depth.min(6) as i32 * 16)
+                            .pr(8)
+                            .gap(7)
+                            .rounded(5)
+                            .bg(bg)
+                            .hover(|v| v.bg(if selected { bg } else { HOVER }))
+                            .children_with_response(|ui| {
+                                if arrow {
+                                    ui.icon(if self.expanded.contains(path) {
+                                        I::ChevronDown
+                                    } else {
+                                        I::ChevronRight
+                                    })
+                                    .size(13)
+                                    .text_color(t.muted_foreground);
+                                } else {
+                                    ui.row().w(13).children(|_| {});
+                                }
+                                ui.icon(icon).size(16).text_color(color);
+                                ui.text(&title)
+                                    .text_color(if selected {
+                                        t.accent
+                                    } else if depth > 0 {
+                                        Color::hex(0xb6bfcc)
+                                    } else {
+                                        t.foreground
+                                    })
+                                    .w_fill()
+                                    .truncate();
+                                if let Row::Skill(i) = row {
+                                    let skill = &self.catalog.skills[*i];
+                                    let same = |other: &catalog::Skill| other.title == skill.title;
+                                    if self.catalog.skills.get(i + 1).is_some_and(same)
+                                        || i.checked_sub(1)
+                                            .and_then(|j| self.catalog.skills.get(j))
+                                            .is_some_and(same)
+                                    {
+                                        let first = skill
+                                            .entries
+                                            .iter()
+                                            .find(|e| e.matches(&self.scope))
+                                            .unwrap_or(&skill.entries[0]);
+                                        let origin = first
+                                            .project
+                                            .as_deref()
+                                            .map(name)
+                                            .unwrap_or_else(|| AGENTS[first.agent].name.into());
+                                        ui.text(if origin.chars().count() > 13 {
+                                            format!(
+                                                "{}…",
+                                                origin.chars().take(12).collect::<String>()
+                                            )
+                                        } else {
+                                            origin
+                                        })
+                                        .text_size(11)
+                                        .muted();
+                                    }
+                                }
+                                if linked {
+                                    ui.icon(I::Link).size(12).text_color(t.muted_foreground);
+                                }
+                            });
+                        ui.tooltip(&r, brief(path));
+                        if depth == 0 {
+                            ui.drag_source(&r, || path.clone());
+                        }
+                        if r.clicked() {
+                            chosen = Some(row.clone())
+                        }
+                    });
+            });
+            match chosen {
+                Some(Row::Skill(i)) => self.select(ui, i, true),
+                Some(Row::File(f, _)) if f.dir => self.expand(ui, f.path),
+                Some(Row::File(f, _)) => self.load(ui, f.path),
+                _ => (),
+            }
+        });
+    }
+    fn detail(&mut self, ui: &mut Ui) {
+        let t = ui.theme();
+        let Some(i) = self.selected else {
+            ui.column().fill().center().gap(12).children(|ui| {
+                ui.icon(if self.scope == Scope::Issues {
+                    I::Alert
+                } else {
+                    I::Layers
+                })
+                .size(32)
+                .text_color(t.muted_foreground);
+                ui.text(if self.scope == Scope::Issues {
+                    "检查入口路径与访问权限"
+                } else if self.scanning {
+                    "正在读取本地技能…"
+                } else {
+                    "选择一项技能查看详情"
+                })
+                .muted();
+            });
+            return;
+        };
+        let s = &self.catalog.skills[i];
+        let main = self.file == s.path.join("SKILL.md");
+        let sub = self.file.strip_prefix(&s.path).unwrap_or(&self.file);
+        ui.column().fill().children(|ui| {
+            ui.row().w_fill().h(54).gap(9).px(17).children(|ui| {
+                ui.icon(I::FileText).size(16).text_color(t.accent);
+                let r = ui
+                    .text(format!("{}  /  {}", s.title, sub.display()))
+                    .w_fill()
+                    .truncate_middle()
+                    .text_size(13)
+                    .response();
+                ui.tooltip(&r, self.file.display());
+                if self.doc.as_ref().is_some_and(|d| !d.blocks.is_empty()) {
+                    ui.segmented(&mut self.raw).small().children(|g| {
+                        g.item(false, "阅读");
+                        g.item(true, "源码");
+                    });
+                }
+                if action(ui, I::Copy, "复制文件内容")
+                    && let Some(doc) = &self.doc
+                {
+                    if doc.image.is_none() {
+                        ui.copy_text(&doc.text);
+                        self.status = "已复制预览文本".into()
+                    } else {
+                        ui.copy_text(self.file.display());
+                        self.status = "已复制图片路径".into()
+                    }
+                }
+                if action(ui, I::FolderOpen, "在文件管理器中显示") {
+                    locate(&self.file)
+                }
+                if action(ui, I::Info, "查看来源与引用") {
+                    ui.open_dialog("sources")
+                }
+            });
+            ui.separator();
+            if self.loading {
+                ui.text("正在读取…").muted();
+                return;
+            }
+            if !self.error.is_empty() {
+                ui.column().fill().p(26).children(|ui| {
+                    ui.text(&self.error).w_fill().text_color(GOLD);
+                });
+                return;
+            }
+            let Some(doc) = &mut self.doc else { return };
+            if doc.short {
+                ui.text("大文件仅展示前 512 KiB").text_color(GOLD);
+            }
+            ui.key((&self.file, self.raw), |ui| {
+                if let Some(img) = &doc.image {
+                    let (w, h) = img.size();
+                    let width = (ui.available_width() - 56.).clamp(100., w.max(100) as f32);
+                    ui.scroll().fill().p(24).children(|ui| {
+                        ui.image(img).size(width, width * h as f32 / w as f32);
+                    });
+                } else if self.raw || doc.blocks.is_empty() {
+                    ui.column().fill().p(12).children(|ui| {
+                        ui.text_input(&mut doc.text)
+                            .multiline(12)
+                            .mono()
+                            .read_only()
+                            .w_fill()
+                            .h_fill();
+                    });
+                } else {
+                    ui.scroll().fill().children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .px(30)
+                            .pt(22)
+                            .pb(44)
+                            .gap(10)
+                            .children(|ui| {
+                                if main {
+                                    ui.row().w_fill().gap(8).children(|ui| {
+                                        ui.icon(I::Package).size(19).text_color(t.accent);
+                                        ui.text(&s.title)
+                                            .font_semibold()
+                                            .text_size(19)
+                                            .w_fill()
+                                            .truncate();
+                                    });
+                                    ui.row().w_fill().gap(8).children(|ui| {
+                                        let first = s
+                                            .entries
+                                            .iter()
+                                            .find(|e| e.matches(&self.scope))
+                                            .unwrap_or(&s.entries[0]);
+                                        ui.text(AGENTS[first.agent].name)
+                                            .text_size(12)
+                                            .text_color(GREEN);
+                                        ui.text("·").muted();
+                                        ui.text(if first.project.is_some() {
+                                            "项目"
+                                        } else {
+                                            "全局"
+                                        })
+                                        .text_size(12)
+                                        .muted();
+                                        if s.linked() {
+                                            ui.icon(I::Link)
+                                                .size(12)
+                                                .text_color(t.muted_foreground);
+                                            ui.text("软链接").text_size(12).muted();
+                                        }
+                                        if s.entries.len() > 1 {
+                                            ui.text(format!("{} 个入口", s.entries.len()))
+                                                .muted()
+                                                .text_size(12);
+                                        }
+                                    });
+                                    if !s.description.is_empty() {
+                                        ui.text(&s.description)
+                                            .text_size(13)
+                                            .line_height(21)
+                                            .line_clamp(4)
+                                            .muted()
+                                            .w_fill()
+                                            .selectable();
+                                    }
+                                    ui.row().w_fill().h(1).my(6).bg(t.border).children(|_| {});
+                                }
+                                reader::render(ui, &doc.blocks);
+                            });
+                    });
+                }
+            });
+        });
+    }
+    fn dialogs(&mut self, ui: &mut Ui) {
+        ui.dialog("sources")
+            .title("技能来源与引用")
+            .w(510)
+            .children(|ui| {
+                if let Some(i) = self.selected {
+                    let s = &self.catalog.skills[i];
+                    label(ui, "真实目录");
+                    ui.text(brief(&s.path)).w_fill().selectable();
+                    for entry in &s.entries {
+                        ui.separator();
+                        ui.text(format!(
+                            "{}  ·  {}",
+                            AGENTS[entry.agent].name,
+                            if entry.linked {
+                                "链接"
+                            } else {
+                                "本地目录"
+                            }
+                        ))
+                        .font_semibold();
+                        ui.text(brief(&entry.path)).w_fill().muted().selectable();
+                    }
+                    if ui.button("复制真实路径").outline().clicked() {
+                        ui.copy_text(s.path.display());
+                        ui.close_dialog("sources")
+                    }
+                }
+            });
+        ui.dialog("roots")
+            .title("管理扫描范围")
+            .w(520)
+            .children(|ui| {
+                self.manage_sources(ui);
+                ui.text("移出后停止扫描该目录，已单独添加的项目将保留。")
+                    .w_fill()
+                    .muted();
+                for p in self.roots.parents.clone() {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text(brief(&p)).w_fill().truncate_middle();
+                        if ui.button("移出").outline().small().clicked() {
+                            self.roots.parents.retain(|r| r != &p);
+                            self.persist(ui);
+                            ui.close_dialog("roots")
+                        }
+                    });
+                }
+            });
+        ui.dialog("forget").title("移出项目").w(425).children(|ui| {
+            if let Scope::Project(p) = self.scope.clone() {
+                ui.text(brief(&p)).w_fill();
+                ui.text("只从清单移出，再次手动添加可以恢复。磁盘文件保持原状。")
+                    .w_fill()
+                    .muted();
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").ghost().clicked() {
+                        ui.close_dialog("forget")
+                    }
+                    if ui.button("移出列表").primary().clicked() {
+                        self.roots.projects.retain(|v| v != &p);
+                        self.roots.ignored.push(p);
+                        self.switch(ui, Scope::All);
+                        self.persist(ui);
+                        ui.close_dialog("forget")
+                    }
+                });
+            }
+        });
+        ui.dialog("copy").title("复制技能").w(510).children(|ui| {
+            let task = self.task(ui);
+            let Some(plan) = &mut self.plan else { return };
+            label(ui, "保留原件");
+            ui.text(brief(&plan.source)).w_fill().selectable();
+            label(ui, "写入位置");
+            ui.flow().w_fill().gap(6).children(|ui| {
+                for i in [SHARED, 0, 1, 2, 3, 4, 5, 6] {
+                    let b = ui.button(AGENTS[i].name).small();
+                    if (if plan.agent == i {
+                        b.primary()
+                    } else {
+                        b.outline()
+                    })
+                    .clicked()
+                    {
+                        plan.agent = i
+                    }
+                }
+            });
+            let dst = destination(plan.agent, plan.project.as_deref()).join(name(&plan.source));
+            ui.text(brief(&dst)).w_fill().selectable();
+            ui.text("创建独立副本，保留现有同名项。其他读取此目录的 Agent 也可能发现它。")
+                .w_fill()
+                .muted();
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").ghost().clicked() {
+                    ui.close_dialog("copy")
+                }
+                if ui.button("确认复制").primary().clicked() {
+                    let src = plan.source.clone();
+                    let base = plan.project.clone().unwrap_or_else(home);
+                    self.copying = true;
+                    task.spawn(move || {
+                        Update::Copied(
+                            transfer::copy(&src, &base, &dst)
+                                .map(|_| dst)
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                    ui.close_dialog("copy")
+                }
+            });
+        });
+    }
+}
