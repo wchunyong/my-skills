@@ -14,6 +14,7 @@ pub fn copy(source: &Path, base: &Path, target: &Path) -> io::Result<()> {
     if !root.join("SKILL.md").is_file() {
         return Err(io::Error::other("源技能已失效"));
     }
+    let revision = crate::package::revision(&root)?;
     fs::create_dir_all(target.parent().unwrap())?;
     fs::create_dir(target).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
@@ -22,7 +23,13 @@ pub fn copy(source: &Path, base: &Path, target: &Path) -> io::Result<()> {
             e
         }
     })?;
-    if let Err(e) = copy_tree(&root, target) {
+    if let Err(e) = copy_tree(&root, target).and_then(|_| {
+        if crate::package::revision(target)? == revision {
+            Ok(())
+        } else {
+            Err(io::Error::other("副本校验失败"))
+        }
+    }) {
         fs::remove_dir_all(target)?;
         return Err(e);
     }
@@ -33,9 +40,7 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
         let x = x?;
         let ty = x.file_type()?;
         let path = dst.join(x.file_name());
-        if x.file_name() == ".git" || x.file_name() == ".DS_Store" {
-            continue;
-        }
+
         if ty.is_dir() {
             fs::create_dir(&path)?;
             copy_tree(&x.path(), &path)?

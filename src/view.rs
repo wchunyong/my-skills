@@ -149,6 +149,7 @@ impl Client {
                 });
             });
         }
+        self.compare_ui(ui);
         self.filters(ui);
         self.project_ui(ui);
         self.discovery_ui(ui);
@@ -612,6 +613,9 @@ impl Client {
                         g.item(false, "阅读");
                         g.item(true, "源码");
                     });
+                }
+                if ui.button("比较").ghost().small().clicked() {
+                    ui.open_dialog("compare")
                 }
                 if action(ui, I::Copy, "复制文件内容")
                     && let Some(doc) = &self.doc

@@ -1,6 +1,7 @@
 mod availability;
 mod catalog;
 mod discovery;
+mod package;
 mod projects;
 mod reader;
 mod refresh;
@@ -22,6 +23,7 @@ use std::{
 };
 
 enum Update {
+    Diff(u64, String),
     Watch(u64, PathBuf, u64),
     Sample(PathBuf, String),
     Progress(u64, String, Option<Catalog>),
@@ -56,6 +58,7 @@ struct CopyPlan {
     agent: usize,
 }
 struct Client {
+    diff: package::Diff,
     filters: availability::Filter,
     states: HashMap<usize, (u8, String)>,
     watch: refresh::Watch,
@@ -97,6 +100,7 @@ impl Client {
         Self {
             filters: Default::default(),
             states: Default::default(),
+            diff: Default::default(),
             watch: Default::default(),
             projects_ui: Default::default(),
             discovery: Default::default(),
@@ -213,6 +217,9 @@ impl Client {
         self.rescan(ui)
     }
     fn clear(&mut self) {
+        self.diff.generation += 1;
+        self.diff.other = None;
+        self.diff.output.clear();
         self.file_id += 1;
         self.tree_id += 1;
         self.selected = None;
@@ -356,6 +363,7 @@ impl Client {
     fn poll(&mut self, ui: &Ui) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Update::Diff(id, text) if id == self.diff.generation => self.diff.output = text,
                 Update::Watch(id, path, stamp) if id == self.scan_id => {
                     self.watch.busy = false;
                     if path == self.file
