@@ -88,6 +88,9 @@ pub fn check_undo(r: &Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
 }
 pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
     check_undo(r, roots, data)?;
+    if unresolved(r) && recovery::interrupted(log, r, roots)? {
+        return Ok(());
+    }
     let c = &r.item;
     if matches!(c.mode, batch::Mode::Remove | batch::Mode::Unlink) {
         return removal::restore(log, r, roots);
@@ -116,14 +119,25 @@ pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Re
     } else {
         &c.after
     };
+    if path == &c.dst && (r.identity.is_empty() || r.identity != recovery::identity(path)?) {
+        return Err(io::Error::other("无法确认目录为本次创建，保留原状"));
+    }
     if &revision(path)? != after {
         return Err(io::Error::other("副本已修改，保留用户内容"));
     }
     if c.mode == batch::Mode::Move {
-        moving::restore(log, r, roots)?;
+        if r.state == "成功" && c.origin.entry.symlink_metadata().is_ok() {
+            return Err(io::Error::other("原位置已被占用"));
+        }
+        if !writable(roots, &c.origin.entry) {
+            return Err(io::Error::other("需要原位置授权"));
+        }
     }
     r.state = "撤销中".into();
     save(log, r)?;
+    if c.mode == batch::Mode::Move {
+        moving::restore(log, r, roots)?;
+    }
     if path != &hold {
         claim(path, &hold)?;
     }
@@ -201,6 +215,8 @@ impl Client {
                     .w_fill();
                 let mut undo = vec![];
                 let mut purge_row = None;
+                let mut compare = None;
+                let mut restore = None;
                 let q = self.history.query.to_lowercase();
                 ui.scroll().h(335).w_fill().children(|ui| {
                     ui.column().w_fill().gap(7).children(|ui| {
@@ -216,12 +232,40 @@ impl Client {
                                 continue;
                             }
                             ui.text(line).w_fill().selectable();
+                            if unresolved(r) {
+                                ui.text(format!(
+                                    "未完成 · {} · 请核对原件与目标，保留恢复材料 {}",
+                                    r.item.info,
+                                    brief(&journal().join(&r.id))
+                                ))
+                                .w_fill()
+                                .muted();
+                            }
                             ui.row().w_fill().gap(6).children(|ui| {
                                 ui.text(format!("{} · 至 {}", r.state, date(r.time + TTL)))
                                     .muted()
                                     .w_fill()
                                     .truncate();
                                 if r.state == "成功" || unresolved(r) {
+                                    if matches!(
+                                        r.item.mode,
+                                        batch::Mode::Copy
+                                            | batch::Mode::Move
+                                            | batch::Mode::Replace
+                                    ) && ui.button("比较").small().clicked()
+                                    {
+                                        compare = Some(r.clone())
+                                    }
+                                    if matches!(
+                                        r.item.mode,
+                                        batch::Mode::Move
+                                            | batch::Mode::Remove
+                                            | batch::Mode::Replace
+                                    ) && r.item.origin.link.is_none()
+                                        && ui.button("另存备份").small().clicked()
+                                    {
+                                        restore = Some(r.clone())
+                                    }
                                     if ui
                                         .button(if unresolved(r) {
                                             "核对恢复"
@@ -253,6 +297,21 @@ impl Client {
                         }
                     });
                 });
+                if let Some(r) = compare {
+                    ui.close_dialog("history");
+                    let roots = self.roots.clone();
+                    let data = self.catalog.clone();
+                    self.task(ui).spawn(move || {
+                        Update::HistoryDiff(
+                            recovery::compare(&r, &roots, &data).unwrap_or_else(|e| e.to_string()),
+                        )
+                    });
+                }
+                if let Some(r) = restore {
+                    self.history.purge = Some(r);
+                    ui.close_dialog("history");
+                    ui.open_dialog("restore-as")
+                }
                 if !undo.is_empty() {
                     ui.close_dialog("history");
                     self.request_undo(ui, undo)
@@ -263,6 +322,34 @@ impl Client {
                     ui.open_dialog("purge")
                 }
             });
+        ui.dialog("restore-as")
+            .title("从恢复副本另存")
+            .w(510)
+            .children(|ui| {
+                if let Some(r) = &self.history.purge {
+                    ui.text("选择已授权的项目技能目录或个人技能目录。保留原路径现有内容。")
+                        .w_fill();
+                    ui.text(brief(&recovery::backup_path(&journal(), r)))
+                        .selectable()
+                        .w_fill();
+                    if ui.button("选择目标目录…").primary().clicked() {
+                        ui.show_file_dialog("recover-dir", cpui::FileDialog::open_folder());
+                        ui.close_dialog("restore-as")
+                    }
+                }
+            });
+        if let Some([dir]) = ui.file_dialog_result("recover-dir")
+            && let Some(r) = self.history.purge.take()
+        {
+            let roots = self.roots.clone();
+            let dir = dir.clone();
+            self.task(ui).spawn(move || {
+                Update::HistoryDiff(
+                    recovery::export(&journal(), &r, &roots, &dir)
+                        .unwrap_or_else(|e| e.to_string()),
+                )
+            });
+        }
         ui.dialog("purge")
             .title("永久清理本次记录和恢复副本")
             .w(490)

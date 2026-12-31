@@ -75,6 +75,8 @@ pub struct Change {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Record {
     #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
     pub group: String,
     pub id: String,
     pub time: u64,
@@ -298,6 +300,7 @@ pub fn stage(c: &Change, id: &str) -> PathBuf {
 }
 pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
     let c = &r.item;
+    save(log, r)?;
     if matches!(c.mode, Mode::Remove | Mode::Unlink) {
         return removal::remove(log, r);
     }
@@ -341,7 +344,7 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
                 return Err(io::Error::other("另存校验失败"));
             }
         }
-        save(log, r)?;
+        recovery::staged(log, r, &tmp)?;
         if c.mode == Mode::Replace {
             return conflict::replace(log, r, &tmp);
         }
@@ -364,6 +367,7 @@ pub fn execute(log: &Path, items: Vec<Change>, cancel: &AtomicBool) -> Vec<Recor
     let mut results = vec![];
     for item in items {
         let mut r = Record {
+            identity: String::new(),
             group: group.clone(),
             id: unique(),
             item,
@@ -384,9 +388,23 @@ pub fn execute(log: &Path, items: Vec<Change>, cancel: &AtomicBool) -> Vec<Recor
                 {
                     "待恢复".into()
                 }
+                Err(e)
+                    if (matches!(r.item.mode, Mode::Replace | Mode::Convert)
+                        && !r.item.dst.is_symlink()
+                        && !r.item.dst.exists())
+                        || (r.item.mode == Mode::Remove
+                            && !moving::matches(&r.item, &r.item.dst)
+                            && log.join(&r.id).is_dir()) =>
+                {
+                    r.item.info = e.to_string();
+                    "待恢复".into()
+                }
                 Err(e) => format!("失败 · {e}"),
             }
         };
+        if r.state == "成功" && !matches!(r.item.mode, Mode::Remove | Mode::Unlink) {
+            r.identity = recovery::identity(&r.item.dst).unwrap_or_default();
+        }
         if let Err(e) = save(log, &r) {
             r.state.push_str(&format!(" · 记录保存失败 {e}"))
         }
