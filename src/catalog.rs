@@ -132,6 +132,14 @@ pub fn destination(i: usize, project: Option<&Path>) -> PathBuf {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Roots {
+    #[serde(skip)]
+    pub shallow: bool,
+    #[serde(skip)]
+    pub focus: Option<PathBuf>,
+    #[serde(skip)]
+    pub locations: HashMap<PathBuf, Vec<PathBuf>>,
+    #[serde(skip)]
+    pub candidates: Vec<PathBuf>,
     pub known: Vec<PathBuf>,
     pub associated: std::collections::BTreeMap<PathBuf, Option<PathBuf>>,
     pub excluded: Vec<PathBuf>,
@@ -182,7 +190,7 @@ impl Scope {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub agent: usize,
     pub path: PathBuf,
@@ -205,7 +213,7 @@ impl Entry {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Skill {
     pub path: PathBuf,
     pub title: String,
@@ -221,7 +229,7 @@ impl Skill {
         self.entries.iter().any(|e| e.linked)
     }
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Catalog {
     pub offline: HashSet<PathBuf>,
     pub candidates: Vec<PathBuf>,
@@ -744,19 +752,62 @@ pub fn discover(
             s.data.agents.push(i)
         }
     }
-    for p in &roots.projects {
-        if roots.blocks(p) || roots.ignored.contains(p) {
-            continue;
+    if roots.shallow {
+        s.data.candidates = roots.candidates.clone();
+        let mut checked = HashSet::new();
+        for p in roots.known.iter().chain(&roots.projects) {
+            if !roots.permits(p) || !checked.insert(p) || crate::projects::offline(p) {
+                continue;
+            }
+            if roots.focus.as_ref().is_some_and(|q| p.starts_with(q)) {
+                s.walk(p, home, true);
+                continue;
+            }
+            let dirs = roots
+                .locations
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| vec![p.clone()]);
+            for dir in dirs {
+                if !roots.permits(&dir) || !dir.canonicalize().is_ok_and(|x| x == dir) {
+                    continue;
+                }
+                for (i, a) in AGENTS[..=SHARED].iter().enumerate() {
+                    let path = dir.join(a.local);
+                    if !a.local.is_empty()
+                        && !roots.blocks(&path)
+                        && (path.is_dir() || path.is_symlink())
+                    {
+                        s.source(&path, i, Some(p));
+                    }
+                }
+                for x in &roots.sources {
+                    if crate::sources::relative_ok(&x.relative) && dir.join(&x.relative).is_dir() {
+                        s.source(&dir.join(&x.relative), CUSTOM, Some(p));
+                    }
+                }
+            }
         }
-        if !s.data.projects.contains(p) {
-            s.data.projects.push(p.clone())
+        if let Some(path) = &roots.focus
+            && !checked.contains(path)
+        {
+            s.walk(path, home, false)
         }
-        s.walk(p, home, true)
-    }
-    let mut parents = roots.parents.clone();
-    parents.sort();
-    for p in &parents {
-        s.walk(p, home, false)
+    } else {
+        for p in &roots.projects {
+            if roots.blocks(p) || roots.ignored.contains(p) {
+                continue;
+            }
+            if !s.data.projects.contains(p) {
+                s.data.projects.push(p.clone())
+            }
+            s.walk(p, home, true)
+        }
+        let mut parents = roots.parents.clone();
+        parents.sort();
+        for p in &parents {
+            s.walk(p, home, false)
+        }
     }
     for p in roots.known.iter().chain(&roots.projects) {
         if !roots.permits(p) {
@@ -786,6 +837,7 @@ pub fn discover(
         .skills
         .sort_by_cached_key(|s| (s.title.to_lowercase(), s.path.clone()));
     s.data.candidates.sort();
+    s.data.candidates.dedup();
     s.data.projects.sort();
     s.data.issues.sort();
     s.data
