@@ -176,7 +176,7 @@ impl Client {
             ui.segmented(&mut plan.mode).small().children(|g|{
                 g.item(batch::Mode::Copy,"独立复制");g.item(batch::Mode::Link,"建立软链接");g.item(batch::Mode::Convert,"链接转副本");g.item(batch::Mode::Move,"移动");
             });
-            changed|=old!=plan.mode;
+            if old!=plan.mode{plan.overrides.clear();changed=true}
             let agents=[SHARED,0,1,2,3,4,5,6].map(|i|(i,AGENTS[i].name));
             ui.row().w_fill().gap(6).children(|ui|{
                 ui.select(&mut plan.pick,&places).w_fill();
@@ -193,22 +193,30 @@ impl Client {
                         if t.agent!=CUSTOM&&ui.select(&mut t.agent,&agents).w(150).changed(){
                             t.folder=catalog::destination(t.agent,if t.base==home(){None}else{Some(&t.base)});changed=true
                         }
-                        ui.text(brief(&t.folder)).truncate_middle().w_fill();
+                        if matches!(plan.mode,batch::Mode::Copy|batch::Mode::Link){
+                            let mut action=plan.overrides.get(&i).copied().unwrap_or(plan.mode);
+                            if ui.select(&mut action,&[(batch::Mode::Copy,"副本"),(batch::Mode::Link,"链接")]).w(92).changed(){
+                                changed=true;plan.overrides.insert(i,action);
+                            }
+                        }
+                        let path=ui.text(brief(&t.folder)).truncate_middle().w_fill().response();ui.tooltip(&path,brief(&t.folder));
                         if ui.button("移出").small().ghost().clicked(){remove=Some(i)}
                     });
                 }
             });});
-            if let Some(i)=remove{plan.targets.remove(i);changed=true}
+            if let Some(i)=remove{plan.targets.remove(i);plan.overrides=plan.overrides.drain().filter(|(n,_)|*n!=i).map(|(n,v)|(if n>i{n-1}else{n},v)).collect();changed=true}
             ui.text(match plan.mode{
                 batch::Mode::Link=>"修改原件会影响全部引用者。原件被移动、分支切换或换电脑后链接可能失效。",
                 batch::Mode::Move=>"仅允许一对一移动。先备份和校验，再撤下独立原入口。存在引用或扫描未完成时请用复制。",
                 batch::Mode::Convert=>"选择原链接所在的目标目录。转换后副本独立维护，原件保留。",
                 _=>"独立副本保留原件。共享目录可能被多个 Agent 读取。分发到全局前请检查私有资料和项目路径。"
             }).muted().w_fill();
-            if changed{self.prepare(ui);return}
+            if changed{plan.retry=None;self.prepare(ui);return}
             let Some(items)=&self.batch.preview else{ui.text("正在检查完整包和实际路径…");return};
             let ready=items.iter().filter(|c|c.ready).count();
-            ui.text(format!("{} 项技能 · {} 个目标 · {} 次写入 · {} 项跳过",plan.sources.len(),plan.targets.len(),ready,items.len()-ready)).font_semibold();
+            let links=items.iter().filter(|c|c.ready&&c.mode==batch::Mode::Link).count();
+            let replacements=items.iter().filter(|c|c.ready&&c.mode==batch::Mode::Replace).count();
+            ui.text(format!("{} 项技能 · {} 个目标 · {ready} 次操作（链接 {links} · 替换 {replacements}）· 跳过 {}",plan.sources.len(),plan.targets.len(),items.len()-ready)).font_semibold();
             let mut resolve=None;
             if items.is_empty(){
                 ui.list(plan.sources.len()).row_height(28).fill().h(164).show(|ui,i|{ui.text(brief(&plan.sources[i])).w_fill().truncate_middle();});
@@ -220,26 +228,29 @@ impl Client {
                     let line=ui.text(&paths).w_fill().truncate_middle().response();ui.tooltip(&line,&paths);
                     ui.row().w_fill().children(|ui|{
                         let hint=ui.text(&item.info).muted().w_fill().truncate().response();ui.tooltip(&hint,&item.info);
-                        if plan.mode==batch::Mode::Copy&&!item.ready&&["同名","大小写","争用","其他链接"].iter().any(|s|item.info.contains(s))&&ui.button("比较与处理").small().outline().clicked(){resolve=Some(idx)}
+                        if item.mode==batch::Mode::Copy&&((!item.ready&&["同名","大小写","争用","其他链接"].iter().any(|s|item.info.contains(s)))||(item.ready&&item.alias.is_empty()&&item.info.contains("同名调用")))&&ui.button("比较与处理").small().outline().clicked(){resolve=Some(idx)}
                     });ui.separator();
                     });
                 });
             }
-            let mode=plan.mode;
+            let mode=plan.mode;let uniform=plan.overrides.is_empty();
             let auto=self.batch.auto.take()==Some(self.batch.generation)&&!self.copying&&!self.scanning&&!ui.key_pressed(cpui::Key::Escape)&&safe_drop(plan,items,&self.catalog);
             if let Some(index)=resolve{
                 let id=self.batch.generation;let item=items[index].clone();
+                let peer=items.iter().find(|x|x.dst==item.dst&&x.src!=item.src).map(|x|x.src.clone());
                 self.conflict=conflict::Conflict{row:Some(index),diff:"正在比较…".into(),..Default::default()};
                 self.task(ui).spawn(move||{
                     let previous=package::revision(&item.dst).ok();
-                    let diff=package::compare(&item.src,&item.dst).unwrap_or_else(|e|e.to_string());
+                    let diff=if item.ready{"文件可以共存，但调用名可能重复。可另存新名称，或返回保留本次复制。".into()}else if let Some(other)=peer{
+                        format!("与另一来源 {} 比较\n{}",brief(&other),package::compare(&item.src,&other).unwrap_or_else(|e|e.to_string()))
+                    }else{package::compare(&item.src,&item.dst).unwrap_or_else(|e|e.to_string())};
                     Update::Conflict(id,index,previous,diff)
                 });
                 ui.close_dialog("copy");ui.open_dialog("conflict");return
             }
             ui.row().w_fill().gap(8).justify_end().children(|ui|{
                 if ui.button("取消").ghost().clicked(){ui.close_dialog("copy");return}
-                if ui.button(format!("确认{} {ready} 项",mode.title())).primary().disabled(ready==0||self.copying).clicked()||auto{
+                if ui.button(format!("确认{} {ready} 项",if uniform&&replacements==0{mode.title()}else{"执行"})).primary().disabled(ready==0||self.copying).clicked()||auto{
                     let mut items=self.batch.preview.take().unwrap();let prior=self.catalog.clone();let roots=self.roots.clone();
                     self.copying=true;self.batch.cancel=Arc::default();let cancel=self.batch.cancel.clone();
                     self.task(ui).spawn(move||{if mode==batch::Mode::Move||items.iter().any(|i|i.mode==batch::Mode::Replace){moving::recheck(&mut items,roots,&prior)}Update::Finished(batch::execute(&batch::journal(),items,&cancel))});
@@ -282,6 +293,16 @@ impl Client {
                         && ui.button("重新检查").outline().clicked()
                     {
                         ui.close_dialog("results");
+                        if let Some(plan) = &mut self.plan {
+                            plan.retry = Some(
+                                self.batch
+                                    .results
+                                    .iter()
+                                    .filter(|r| r.state.starts_with("失败"))
+                                    .map(|r| (r.item.src.clone(), r.item.folder.clone()))
+                                    .collect(),
+                            );
+                        }
                         self.prepare(ui);
                         ui.open_dialog("copy")
                     }

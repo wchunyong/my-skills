@@ -44,6 +44,8 @@ impl Mode {
 }
 #[derive(Clone, Default)]
 pub struct CopyPlan {
+    pub overrides: HashMap<usize, Mode>,
+    pub retry: Option<HashSet<(PathBuf, PathBuf)>>,
     pub origins: HashMap<PathBuf, moving::Origin>,
     pub mode: Mode,
     pub owned: HashSet<(PathBuf, PathBuf)>,
@@ -134,13 +136,25 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
     let mut taken = HashMap::<String, usize>::new();
     for src in &plan.sources {
         let stamp = revision(src).map_err(|e| e.to_string());
-        for t in &plan.targets {
+        for (idx, t) in plan.targets.iter().enumerate() {
+            if plan
+                .retry
+                .as_ref()
+                .is_some_and(|only| !only.contains(&(src.clone(), t.folder.clone())))
+            {
+                continue;
+            }
+            let mode = if matches!(plan.mode, Mode::Copy | Mode::Link) {
+                plan.overrides.get(&idx).copied().unwrap_or(plan.mode)
+            } else {
+                plan.mode
+            };
             let mut c = Change {
                 origin: plan.origins.get(src).cloned().unwrap_or_default(),
                 alias: String::new(),
                 after: String::new(),
                 previous: String::new(),
-                mode: plan.mode,
+                mode,
                 src: src.clone(),
                 dst: t.folder.join(name(src)),
                 base: t.base.clone(),
@@ -170,7 +184,7 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 {
                     return Err(io::Error::other("父级链接未指向已知技能目录"));
                 }
-                if plan.mode == Mode::Move {
+                if mode == Mode::Move {
                     if c.origin.entry.as_os_str().is_empty() || t.agent == catalog::CUSTOM {
                         return Err(io::Error::other(
                             "请选独立、非托管的具体来源和目标，或改用复制",
@@ -178,14 +192,14 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                     }
                     moving::validate(&c)?;
                 }
-                if plan.mode == Mode::Link
+                if mode == Mode::Link
                     && (!matches!(t.agent, 0..=3 | SHARED)
                         || src.starts_with(home().join(".codex/plugins"))
                         || src.starts_with(home().join(".claude/plugins")))
                 {
                     return Err(io::Error::other("目标不支持链接或原件位于插件缓存"));
                 }
-                if plan.mode == Mode::Convert {
+                if mode == Mode::Convert {
                     if plan.owned.contains(&(dst.clone(), src.clone()))
                         && fs::read_link(&dst).as_ref().ok() == Some(src)
                     {
@@ -216,9 +230,9 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 }
                 Ok((
                     dst,
-                    if plan.mode == Mode::Move {
+                    if mode == Mode::Move {
                         "校验后撤下原入口"
-                    } else if plan.mode == Mode::Link {
+                    } else if mode == Mode::Link {
                         "新增单项软链接 · 共用原件"
                     } else if physical.is_dir() {
                         "新增副本"
@@ -238,14 +252,22 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                     let key = c.dst.to_string_lossy().to_lowercase();
                     if let Some(idx) = taken.get(&key) {
                         let prior = &mut changes[*idx];
-                        if prior.version == c.version {
+                        if prior.mode != c.mode {
+                            prior.ready = false;
+                            prior.info = "同一目录选择了不同操作，请统一动作".into();
+                            c.ready = false;
+                            c.info = prior.info.clone();
+                        } else if prior.version == c.version
+                            && (mode != Mode::Link || prior.src == c.src)
+                        {
                             prior.info.push_str(" · 合并重复目标");
                             continue;
+                        } else {
+                            prior.ready = false;
+                            prior.info = "多个来源争用，跳过".into();
+                            c.ready = false;
+                            c.info = prior.info.clone();
                         }
-                        prior.ready = false;
-                        prior.info = "多个来源争用，跳过".into();
-                        c.ready = false;
-                        c.info = prior.info.clone();
                     } else {
                         taken.insert(key, changes.len());
                     }

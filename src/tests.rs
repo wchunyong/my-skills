@@ -850,3 +850,29 @@ fn thousand_projects_while_discovery_paused() {
         assert!(elapsed < Duration::from_secs(1));
     });
 }
+#[test]
+fn mixed_target_operations_and_failed_retry() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let mut p = batch_fixture(&h);
+    p.sources = vec![h.join("src/three")];
+    p.overrides.insert(1, batch::Mode::Link);
+    let items = batch::inspect(&p, &Roots::default());
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].mode, batch::Mode::Copy);
+    assert_eq!(items[1].mode, batch::Mode::Link);
+    let mut duplicate = p.clone();
+    duplicate.targets[1] = duplicate.targets[0].clone();
+    assert!(
+        batch::inspect(&duplicate, &Roots::default())
+            .iter()
+            .all(|i| !i.ready)
+    );
+    p.retry = Some(HashSet::from([(
+        items[1].src.clone(),
+        items[1].folder.clone(),
+    )]));
+    let retry = batch::inspect(&p, &Roots::default());
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].dst, items[1].dst);
+}
