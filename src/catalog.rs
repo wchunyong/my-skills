@@ -132,6 +132,8 @@ pub fn destination(i: usize, project: Option<&Path>) -> PathBuf {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Roots {
+    pub known: Vec<PathBuf>,
+    pub associated: std::collections::BTreeMap<PathBuf, Option<PathBuf>>,
     pub excluded: Vec<PathBuf>,
     pub sources: Vec<crate::sources::Source>,
     pub projects: Vec<PathBuf>,
@@ -221,6 +223,7 @@ impl Skill {
 }
 #[derive(Default, Clone)]
 pub struct Catalog {
+    pub offline: HashSet<PathBuf>,
     pub candidates: Vec<PathBuf>,
     pub skipped: usize,
     pub skills: Vec<Skill>,
@@ -312,6 +315,12 @@ impl Scan<'_> {
             return self.error(&file, e);
         }
         let (title, description) = header(&String::from_utf8_lossy(&bytes));
+        if !real.is_file() && (title.is_empty() || description.is_empty()) {
+            self.error(p, "缺少技能名称或描述，请检查文件头");
+            if project.is_some() {
+                return;
+            }
+        }
         let title = if title.is_empty() { name(p) } else { title };
         let search =
             format!("{} {} {} {}", title, description, brief(p), brief(&real)).to_lowercase();
@@ -748,6 +757,30 @@ pub fn discover(
     parents.sort();
     for p in &parents {
         s.walk(p, home, false)
+    }
+    for p in roots.known.iter().chain(&roots.projects) {
+        if !roots.permits(p) {
+            continue;
+        }
+        if crate::projects::offline(p) {
+            s.data.offline.insert(p.clone());
+            s.error(p, "离线、无权限或真实位置变化");
+        }
+        if !s.data.projects.contains(p) {
+            s.data.projects.push(p.clone())
+        }
+    }
+    for (p, project) in &roots.associated {
+        if roots.permits(p)
+            && project.as_ref().is_none_or(|a| s.data.projects.contains(a))
+            && p.canonicalize().is_ok_and(|q| q == *p)
+        {
+            s.add(p, CUSTOM, project.as_deref());
+            s.data.candidates.retain(|c| c != p);
+            if !s.data.agents.contains(&CUSTOM) {
+                s.data.agents.push(CUSTOM)
+            }
+        }
     }
     s.data
         .skills
