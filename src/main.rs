@@ -1,3 +1,4 @@
+mod availability;
 mod catalog;
 mod discovery;
 mod projects;
@@ -55,6 +56,8 @@ struct CopyPlan {
     agent: usize,
 }
 struct Client {
+    filters: availability::Filter,
+    states: HashMap<usize, (u8, String)>,
     watch: refresh::Watch,
     projects_ui: projects::ProjectDialog,
     discovery: discovery::Discovery,
@@ -92,6 +95,8 @@ impl Client {
     fn new(roots: Roots) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            filters: Default::default(),
+            states: Default::default(),
             watch: Default::default(),
             projects_ui: Default::default(),
             discovery: Default::default(),
@@ -185,6 +190,7 @@ impl Client {
         self.status = if parent {
             format!("扫描范围  {}", brief(&p))
         } else {
+            self.filters = Default::default();
             self.scope = Scope::Project(p);
             self.query.clear();
             self.clear();
@@ -276,9 +282,9 @@ impl Client {
         }
     }
     fn switch(&mut self, ui: &Ui, s: Scope) {
+        self.filters = Default::default();
         self.scope = s;
         self.clear();
-        self.query.clear();
         self.status.clear();
         self.filter(ui)
     }
@@ -296,10 +302,22 @@ impl Client {
     }
     fn rebuild(&mut self) {
         self.rows.clear();
+        self.states = if self.filters.effective {
+            self.filters.classify(&self.catalog, &self.scope)
+        } else {
+            HashMap::new()
+        };
         let query = self.query.trim().to_lowercase();
         for i in 0..self.catalog.skills.len() {
             let s = &self.catalog.skills[i];
-            if !s.matches(&self.scope) || !s.search.contains(&query) {
+            let duplicate = |other: &catalog::Skill| other.title == s.title;
+            let dup = self.catalog.skills.get(i + 1).is_some_and(duplicate)
+                || i.checked_sub(1)
+                    .and_then(|j| self.catalog.skills.get(j))
+                    .is_some_and(duplicate);
+            if !self.filters.matches(i, s, &self.scope, &self.states, dup)
+                || !s.search.contains(query.trim_start_matches('/'))
+            {
                 continue;
             }
             self.rows.push(Row::Skill(i));

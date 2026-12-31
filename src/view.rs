@@ -149,6 +149,7 @@ impl Client {
                 });
             });
         }
+        self.filters(ui);
         self.project_ui(ui);
         self.discovery_ui(ui);
         self.sources_ui(ui);
@@ -332,7 +333,20 @@ impl Client {
         let t = ui.theme();
         ui.column().fill().bg(LIST).children(|ui| {
             ui.row().w_fill().px(16).gap(9).h(54).children(|ui| {
-                ui.text(self.scope.label())
+                let total = self
+                    .rows
+                    .iter()
+                    .filter(|r| matches!(r, Row::Skill(_)))
+                    .count();
+                let caption = if self.filters.effective {
+                    format!(
+                        "{} · 此处可用",
+                        AGENTS[self.filters.agent.unwrap_or(0)].name
+                    )
+                } else {
+                    self.scope.label()
+                };
+                ui.text(format!("{caption}  {total}"))
                     .text_size(15)
                     .font_semibold()
                     .truncate()
@@ -375,6 +389,18 @@ impl Client {
                 if r.changed() {
                     self.filter(ui)
                 }
+                if ui
+                    .button(if self.filters == Default::default() {
+                        "筛选"
+                    } else {
+                        "已筛选"
+                    })
+                    .ghost()
+                    .small()
+                    .clicked()
+                {
+                    ui.open_dialog("filters")
+                }
                 if !self.query.is_empty() && action(ui, I::Close, "清空搜索") {
                     self.query.clear();
                     self.filter(ui)
@@ -387,7 +413,11 @@ impl Client {
                     } else if !self.query.is_empty() {
                         "没有匹配项，试试其他关键词"
                     } else {
-                        "此位置暂无技能"
+                        if matches!(self.scope, Scope::Project(_)) && !self.filters.effective {
+                            "本项目没有自己的技能，打开筛选查看「此处可用」"
+                        } else {
+                            "此位置暂无技能"
+                        }
                     })
                     .muted()
                     .w_fill();
@@ -602,6 +632,9 @@ impl Client {
                 }
             });
             ui.separator();
+            if let Some((_, reason)) = self.states.get(&i) {
+                ui.text(reason).w_fill().text_color(GOLD).text_size(12);
+            }
             if self.loading {
                 ui.text("正在读取…").muted();
                 return;
@@ -704,6 +737,13 @@ impl Client {
             .children(|ui| {
                 if let Some(i) = self.selected {
                     let s = &self.catalog.skills[i];
+                    ui.text(format!(
+                        "调用名 /{} · {} 个入口 · {} 秒前检查",
+                        s.title,
+                        s.entries.len(),
+                        refresh::now().saturating_sub(self.watch.checked)
+                    ))
+                    .w_fill();
                     label(ui, "真实目录");
                     ui.text(brief(&s.path)).w_fill().selectable();
                     for entry in &s.entries {
@@ -719,6 +759,24 @@ impl Client {
                         ))
                         .font_semibold();
                         ui.text(brief(&entry.path)).w_fill().muted().selectable();
+                        let readers = AGENTS[..SHARED]
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| availability::accepts(*i, entry.agent))
+                            .map(|(_, a)| a.name)
+                            .collect::<Vec<_>>();
+                        if !readers.is_empty() {
+                            ui.text(format!("可能读取 · {}", readers.join("、")))
+                                .muted()
+                                .w_fill();
+                        }
+                        if entry.agent == catalog::CUSTOM {
+                            for source in &self.roots.sources {
+                                if entry.path.starts_with(&source.path) {
+                                    ui.text(&source.label).w_fill();
+                                }
+                            }
+                        }
                     }
                     if ui.button("复制真实路径").outline().clicked() {
                         ui.copy_text(s.path.display());
