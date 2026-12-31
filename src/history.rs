@@ -111,6 +111,9 @@ pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Re
     if revision(path)? != c.version {
         return Err(io::Error::other("副本已修改，保留用户内容"));
     }
+    if c.mode == batch::Mode::Move {
+        moving::restore(log, r, roots)?;
+    }
     r.state = "撤销中".into();
     save(log, r)?;
     if path != &hold {
@@ -131,6 +134,11 @@ pub fn undo(log: &Path, r: &mut Record, roots: &Roots, data: &Catalog) -> io::Re
     save(log, r)
 }
 pub fn undo_many(log: &Path, mut rows: Vec<Record>, roots: Roots, data: Catalog) -> String {
+    let data = if cfg!(test) {
+        data
+    } else {
+        moving::fresh(roots.clone(), &data)
+    };
     let mut success = 0;
     let mut errors = vec![];
     for r in &mut rows {

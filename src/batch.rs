@@ -24,18 +24,21 @@ pub enum Mode {
     Copy,
     Link,
     Convert,
+    Move,
 }
 impl Mode {
     pub fn title(self) -> &'static str {
         match self {
             Self::Copy => "复制",
             Self::Link => "软链接",
+            Self::Move => "移动",
             Self::Convert => "链接转副本",
         }
     }
 }
 #[derive(Clone, Default)]
 pub struct CopyPlan {
+    pub origins: HashMap<PathBuf, moving::Origin>,
     pub mode: Mode,
     pub owned: HashSet<(PathBuf, PathBuf)>,
     pub sources: Vec<PathBuf>,
@@ -45,6 +48,8 @@ pub struct CopyPlan {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Change {
+    #[serde(default)]
+    pub origin: moving::Origin,
     #[serde(default)]
     pub mode: Mode,
     pub src: PathBuf,
@@ -117,6 +122,7 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
         let stamp = revision(src).map_err(|e| e.to_string());
         for t in &plan.targets {
             let mut c = Change {
+                origin: plan.origins.get(src).cloned().unwrap_or_default(),
                 mode: plan.mode,
                 src: src.clone(),
                 dst: t.folder.join(name(src)),
@@ -145,6 +151,14 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                     })
                 {
                     return Err(io::Error::other("父级链接未指向已知技能目录"));
+                }
+                if plan.mode == Mode::Move {
+                    if c.origin.entry.as_os_str().is_empty() || t.agent == catalog::CUSTOM {
+                        return Err(io::Error::other(
+                            "请选独立、非托管的具体来源和目标，或改用复制",
+                        ));
+                    }
+                    moving::validate(&c)?;
                 }
                 if plan.mode == Mode::Link
                     && (!matches!(t.agent, 0..=3 | SHARED)
@@ -184,7 +198,9 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 }
                 Ok((
                     dst,
-                    if plan.mode == Mode::Link {
+                    if plan.mode == Mode::Move {
+                        "校验后撤下原入口"
+                    } else if plan.mode == Mode::Link {
                         "新增单项软链接 · 共用原件"
                     } else if physical.is_dir() {
                         "新增副本"
@@ -218,6 +234,24 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 }
             }
             changes.push(c)
+        }
+    }
+    if plan.mode == Mode::Move {
+        for c in &mut changes {
+            if plan.targets.len() != 1 || c.info.contains("合并重复") {
+                c.ready = false;
+                c.info = "移动只允许一对一目标，不能合并来源".into();
+            } else if c.ready {
+                c.info = format!(
+                    "校验目标后撤下{} {}",
+                    if c.origin.link.is_some() {
+                        "链接，保留原件"
+                    } else {
+                        "原目录"
+                    },
+                    brief(&c.origin.entry)
+                )
+            }
         }
     }
     changes
@@ -259,6 +293,12 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
     {
         return Err(io::Error::other("预览后路径或内容改变，请重新检查"));
     }
+    if c.mode == Mode::Move {
+        moving::validate(c)?;
+        if c.origin.link.is_none() {
+            moving::backup(log, r)?;
+        }
+    }
     if c.mode == Mode::Link {
         return links::install(log, r);
     }
@@ -275,7 +315,11 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
         if c.mode == Mode::Convert {
             return links::convert(c, &tmp);
         }
-        claim(&tmp, &c.dst)
+        claim(&tmp, &c.dst)?;
+        if c.mode == Mode::Move {
+            moving::finish(r)?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(tmp);
@@ -300,6 +344,13 @@ pub fn execute(log: &Path, items: Vec<Change>, cancel: &AtomicBool) -> Vec<Recor
         } else {
             match apply(log, &r) {
                 Ok(()) => "成功".into(),
+                Err(_)
+                    if r.item.mode == Mode::Move
+                        && !moving::matches(&r.item, &r.item.origin.entry)
+                        && log.join(&r.id).is_dir() =>
+                {
+                    "待恢复".into()
+                }
                 Err(e) => format!("失败 · {e}"),
             }
         };

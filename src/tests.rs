@@ -597,3 +597,54 @@ fn link_convert_and_undo() {
     assert!(src.is_dir());
     assert!(!dst.is_symlink());
 }
+#[test]
+fn move_rolls_back_on_detach_failure_and_restores() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    fixture(&h, "A/.agents/skills/review");
+    fs::create_dir(h.join("B")).unwrap();
+    let a = h.join("A");
+    let b = h.join("B");
+    let src = a.join(".agents/skills/review");
+    let dst = b.join(".claude/skills/review");
+    let roots = Roots {
+        projects: vec![a.clone(), b.clone()],
+        ..Default::default()
+    };
+    let scan = || catalog::scan(&h, &roots, &AtomicBool::default());
+    let mut p = CopyPlan {
+        mode: batch::Mode::Move,
+        origins: moving::origins(&scan(), &Scope::Project(a.clone()), &roots),
+        sources: vec![src.clone()],
+        targets: vec![batch::Target::new(Some(&b), 1)],
+        ..Default::default()
+    };
+    let log = h.join("log");
+    let item = batch::inspect(&p, &roots).remove(0);
+    assert!(item.ready, "{}", item.info);
+    fs::create_dir(src.with_file_name(".my-skills-source-1")).unwrap();
+    let failed = batch::Record {
+        id: "1".into(),
+        group: "test".into(),
+        time: refresh::now(),
+        item,
+        state: "执行中".into(),
+    };
+    assert!(batch::apply(&log, &failed).is_err());
+    assert!(src.is_dir());
+    assert!(!dst.exists());
+    fs::create_dir(&dst).unwrap();
+    assert!(batch::apply(&log, &failed).is_err());
+    assert!(src.is_dir());
+    fs::remove_dir(&dst).unwrap();
+    let mut record =
+        batch::execute(&log, batch::inspect(&p, &roots), &AtomicBool::default()).remove(0);
+    assert_eq!(record.state, "成功");
+    assert!(!src.exists());
+    assert!(dst.is_dir());
+    history::undo(&log, &mut record, &roots, &scan()).unwrap();
+    assert!(src.join("scripts/run.py").is_file());
+    assert!(!dst.exists());
+    p.targets.push(batch::Target::new(Some(&b), 3));
+    assert!(batch::inspect(&p, &roots).iter().all(|c| !c.ready));
+}
