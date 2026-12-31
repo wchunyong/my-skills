@@ -227,6 +227,7 @@ struct Scan<'a> {
     data: Catalog,
     index: HashMap<PathBuf, usize>,
     seen: HashSet<PathBuf>,
+    global: Vec<PathBuf>,
     roots: &'a Roots,
     stop: &'a AtomicBool,
 }
@@ -278,7 +279,9 @@ impl Scan<'_> {
         if let Some(i) = self.index.get(&real) {
             let s = &mut self.data.skills[*i];
             s.search.push_str(&format!(" {}", brief(p).to_lowercase()));
-            s.entries.push(entry);
+            if !s.entries.iter().any(|e| e.path == entry.path) {
+                s.entries.push(entry);
+            }
             return;
         }
         let file = if real.is_file() {
@@ -317,6 +320,14 @@ impl Scan<'_> {
         while let Some(dir) = stack.pop() {
             if self.stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if boundary.is_none()
+                && dir
+                    .canonicalize()
+                    .is_ok_and(|real| !self.global.iter().any(|p| real.starts_with(p)))
+            {
+                self.error(&dir, "链接指向未授权目录，请添加自定义来源");
+                continue;
             }
             if let Some(project) = boundary.as_ref()
                 && let Ok(real) = dir.canonicalize()
@@ -359,6 +370,16 @@ impl Scan<'_> {
                     continue;
                 }
                 if !p.is_dir() {
+                    continue;
+                }
+                if boundary.is_none()
+                    && p.is_symlink()
+                    && p.canonicalize().is_ok_and(|real| {
+                        !self.global.iter().any(|d| real.starts_with(d))
+                            && !self.index.contains_key(&real)
+                    })
+                {
+                    self.error(&p, "链接指向未授权目录，请添加自定义来源");
                     continue;
                 }
                 if let Some(project) = boundary.as_ref()
@@ -467,7 +488,26 @@ impl Scan<'_> {
     }
 }
 pub fn scan(home: &Path, roots: &Roots, stop: &AtomicBool) -> Catalog {
+    let base = home.canonicalize().unwrap_or_else(|_| home.into());
+    let mut global: Vec<_> = AGENTS[..=SHARED]
+        .iter()
+        .map(|a| base.join(a.global))
+        .collect();
+    global.extend(roots.sources.iter().map(|s| s.path.clone()));
+    global.extend(
+        [
+            ".codex/plugins/cache",
+            ".claude/plugins/cache",
+            ".openclaw/workspace/skills",
+            ".workbuddy-ai/skills",
+        ]
+        .map(|p| base.join(p)),
+    );
+    global.push(PathBuf::from("/etc/codex/skills"));
+    #[cfg(target_os = "macos")]
+    global.push(PathBuf::from("/private/etc/codex/skills"));
     let mut s = Scan {
+        global,
         data: Catalog::default(),
         index: HashMap::new(),
         roots,
@@ -506,7 +546,9 @@ pub fn scan(home: &Path, roots: &Roots, stop: &AtomicBool) -> Catalog {
         {
             s.data.agents.push(i)
         }
-        if path.is_dir() || path.is_symlink() {
+        if let Err(err) = path.try_exists() {
+            s.error(&path, err);
+        } else if path.is_dir() || path.is_symlink() {
             s.source(&path, i, None);
         }
     }
@@ -524,7 +566,12 @@ pub fn scan(home: &Path, roots: &Roots, stop: &AtomicBool) -> Catalog {
         }
     }
     for cache in [".codex/plugins/cache", ".claude/plugins/cache"] {
-        let mut todo = vec![(home.join(cache), 0)];
+        let root = home.join(cache);
+        if root.canonicalize().is_ok_and(|p| !s.global.contains(&p)) {
+            s.error(&root, "缓存指向未授权目录");
+            continue;
+        }
+        let mut todo = vec![(root, 0)];
         while let Some((path, d)) = todo.pop() {
             if stop.load(Ordering::Relaxed) {
                 break;

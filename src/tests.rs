@@ -229,7 +229,7 @@ fn file_limits() {
 #[test]
 fn custom_system_and_flat_sources() {
     let h = tempdir().unwrap();
-    let h = h.path();
+    let h = &h.path().canonicalize().unwrap();
     fixture(h, "external/tool");
     fixture(h, ".codex/skills/.system/readonly");
     fs::create_dir_all(h.join(".pi/agent/skills")).unwrap();
@@ -249,4 +249,24 @@ fn custom_system_and_flat_sources() {
         1
     );
     assert!(!sources::relative_ok("../../work"));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_source_requires_consent() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    fixture(&h, "external/review");
+    fs::create_dir_all(h.join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink(h.join("external/review"), h.join(".claude/skills/review")).unwrap();
+    let mut r = Roots::default();
+    let c = catalog::scan(&h, &r, &AtomicBool::default());
+    assert!(c.skills.is_empty());
+    assert!(c.issues.iter().any(|e| e.contains("未授权")));
+    r.sources.push(sources::Source {
+        path: h.join("external"),
+        ..Default::default()
+    });
+    let c = catalog::scan(&h, &r, &AtomicBool::default());
+    assert_eq!(c.skills[0].entries.len(), 2);
 }
