@@ -800,3 +800,53 @@ fn interrupted_replace_and_preserve_new_directory() {
     assert!(history::undo(&log, &mut record, &roots, &Catalog::default()).is_err());
     assert!(dst.is_dir());
 }
+#[test]
+fn thousand_projects_while_discovery_paused() {
+    let t = tempdir().unwrap();
+    let h = t.path().canonicalize().unwrap();
+    let work = h.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let mut app = Client::new(Roots {
+        parents: vec![work],
+        ..Default::default()
+    });
+    for i in 0..1000 {
+        let p = h.join(format!("work/project-{i:04}"));
+        let path = p.join(".agents/skills").join(format!("tool-{i:04}"));
+        app.catalog.projects.push(p.clone());
+        app.catalog.skills.push(catalog::Skill {
+            title: name(&path),
+            description: String::new(),
+            search: path.display().to_string(),
+            path: path.clone(),
+            entries: vec![catalog::Entry {
+                agent: catalog::SHARED,
+                path,
+                linked: false,
+                project: Some(p),
+            }],
+        });
+    }
+    let pause = AtomicBool::new(true);
+    let stop = AtomicBool::default();
+    let r = app.roots.clone();
+    thread::scope(|s| {
+        let worker = s.spawn(|| catalog::discover(&h, &r, &stop, &pause, &mut |_, _| {}));
+        let start = Instant::now();
+        app.recount();
+        app.query = "tool-0999".into();
+        app.rebuild();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.locations.len(), 1000);
+        app.started = true;
+        app.scanning = true;
+        let mut ctx = Context::new(palette());
+        let mut target = Offscreen::new(1240., 806., 1.).unwrap();
+        ctx.frame(&mut target, &mut app);
+        let elapsed = start.elapsed();
+        pause.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+        println!("1,000 projects and skills: recount, search and offscreen frame {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1));
+    });
+}

@@ -86,6 +86,8 @@ struct Client {
     query: String,
     rows: Vec<Row>,
     counts: HashMap<Scope, usize>,
+    project_names: HashSet<String>,
+    locations: HashMap<PathBuf, Vec<PathBuf>>,
     selected: Option<usize>,
     file: PathBuf,
     tree: HashMap<PathBuf, Vec<FileRow>>,
@@ -130,6 +132,8 @@ impl Client {
             query: String::new(),
             rows: vec![],
             counts: HashMap::new(),
+            project_names: Default::default(),
+            locations: Default::default(),
             selected: None,
             file: PathBuf::new(),
             tree: HashMap::new(),
@@ -370,6 +374,15 @@ impl Client {
     }
     fn recount(&mut self) {
         self.counts.clear();
+        self.locations = self.catalog.location_map();
+        self.project_names.clear();
+        let mut names = HashSet::new();
+        for p in &self.catalog.projects {
+            let title = name(p);
+            if !names.insert(title.clone()) {
+                self.project_names.insert(title);
+            }
+        }
         for s in &self.catalog.skills {
             let mut scopes = HashSet::from([Scope::All]);
             if s.linked() {
@@ -475,8 +488,7 @@ impl Client {
                     let raw = self.raw;
                     self.clear();
                     self.batch.anchor = None;
-                    let paths = data.skills.iter().map(|s| &s.path).collect::<HashSet<_>>();
-                    self.batch.marked.retain(|p| paths.contains(p));
+
                     self.catalog = data;
                     self.recount();
                     if let Scope::Project(p) = &self.scope
@@ -485,6 +497,18 @@ impl Client {
                         self.scope = Scope::All
                     }
                     self.rebuild();
+                    let paths = self
+                        .rows
+                        .iter()
+                        .filter_map(|r| {
+                            if let Row::Skill(i) = r {
+                                Some(&self.catalog.skills[*i].path)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<HashSet<_>>();
+                    self.batch.marked.retain(|p| paths.contains(p));
                     if let Some(i) = self.rows.iter().find_map(|r| match r {
                         Row::Skill(i) if old.as_ref() == Some(&self.catalog.skills[*i].path) => {
                             Some(*i)
