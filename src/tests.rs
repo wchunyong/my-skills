@@ -625,6 +625,7 @@ fn move_rolls_back_on_detach_failure_and_restores() {
     assert!(item.ready, "{}", item.info);
     fs::create_dir(src.with_file_name(".my-skills-source-1")).unwrap();
     let failed = batch::Record {
+        identity: String::new(),
         id: "1".into(),
         group: "test".into(),
         time: refresh::now(),
@@ -751,4 +752,51 @@ fn placement_rules_and_compact_ui() {
     if std::env::var_os("CHECK_UI").is_some() {
         snapshot(&target, "target/compact.png");
     }
+}
+#[test]
+fn interrupted_replace_and_preserve_new_directory() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let log = h.join("log");
+    let plan = batch_fixture(&h);
+    let roots = Roots {
+        projects: vec![h.join("B"), h.join("C")],
+        ..Default::default()
+    };
+    let items = batch::inspect(&plan, &roots);
+    let mut c = items
+        .iter()
+        .find(|c| c.info.contains("同名"))
+        .unwrap()
+        .clone();
+    c.mode = batch::Mode::Replace;
+    c.previous = package::revision(&c.dst).unwrap();
+    c.ready = true;
+    let r = batch::Record {
+        id: "98765".into(),
+        item: c,
+        group: String::new(),
+        identity: String::new(),
+        time: 0,
+        state: "执行中".into(),
+    };
+    batch::save(&log, &r).unwrap();
+    let stage = batch::stage(&r.item, &r.id);
+    transfer::copy(&r.item.src, &r.item.base, &stage).unwrap();
+    batch::claim(&r.item.dst, &stage.with_extension("old")).unwrap();
+    let mut interrupted = history::read(&log).remove(0);
+    history::undo(&log, &mut interrupted, &roots, &Catalog::default()).unwrap();
+    assert_eq!(package::revision(&r.item.dst).unwrap(), r.item.previous);
+    assert!(!stage.exists());
+    let mut record = batch::execute(
+        &log,
+        vec![items.iter().find(|c| c.ready).unwrap().clone()],
+        &AtomicBool::default(),
+    )
+    .remove(0);
+    let dst = record.item.dst.clone();
+    fs::rename(&dst, h.join("replaced")).unwrap();
+    transfer::copy(&record.item.src, &record.item.base, &dst).unwrap();
+    assert!(history::undo(&log, &mut record, &roots, &Catalog::default()).is_err());
+    assert!(dst.is_dir());
 }

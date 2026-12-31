@@ -10,6 +10,7 @@ mod moving;
 mod package;
 mod projects;
 mod reader;
+mod recovery;
 mod refresh;
 mod removal;
 mod sources;
@@ -30,6 +31,7 @@ use std::{
 };
 
 enum Update {
+    HistoryDiff(String),
     Removal(u64, Result<batch::Change, String>),
     Conflict(u64, usize, Option<String>, String),
     History(Vec<batch::Record>),
@@ -522,6 +524,10 @@ impl Client {
                 }
                 Update::Preview(id, items) if id == self.batch.generation => {
                     self.batch.preview = Some(items)
+                }
+                Update::HistoryDiff(text) => {
+                    self.history.message = text;
+                    ui.open_dialog("undo-result")
                 }
                 Update::History(rows) => {
                     let alert = rows.iter().any(history::unresolved)
