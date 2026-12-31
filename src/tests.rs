@@ -376,3 +376,43 @@ fn known_sources_update_without_walking_parents() {
     revoked.retain_offline(&first, &r);
     assert!(revoked.skills.is_empty());
 }
+#[test]
+fn effective_scope_and_precedence() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let project = h.join("shop");
+    fixture(&project, ".agents/skills/review");
+    fixture(&project, "api/.agents/skills/test-api");
+    fixture(&h, ".claude/skills/review");
+    fixture(&project, ".claude/skills/review");
+    let c = catalog::scan(
+        &h,
+        &Roots {
+            projects: vec![project.clone()],
+            ..Default::default()
+        },
+        &AtomicBool::default(),
+    );
+    let scope = Scope::Project(project.clone());
+    let mut f = availability::Filter {
+        effective: true,
+        agent: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(f.classify(&c, &scope).len(), 1);
+    f.cwd = Some(project.join("api"));
+    assert_eq!(f.classify(&c, &scope).len(), 2);
+    f.agent = Some(1);
+    let states = f.classify(&c, &scope);
+    assert_eq!(states.len(), 2);
+    for (i, (rank, _)) in states {
+        assert_eq!(
+            rank,
+            if c.skills[i].path.starts_with(&project) {
+                2
+            } else {
+                1
+            }
+        )
+    }
+}
