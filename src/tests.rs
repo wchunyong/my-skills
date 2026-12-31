@@ -718,3 +718,37 @@ fn removal_distinguishes_links_and_actual_directories() {
     history::undo(&log, &mut record, &roots, &scan()).unwrap();
     assert!(src.is_dir());
 }
+#[test]
+fn placement_rules_and_compact_ui() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let p = h.join("app");
+    fixture(&p, ".agents/skills/review");
+    fixture(&p, "api/.agents/skills/other");
+    fs::create_dir_all(p.join(".pi/skills")).unwrap();
+    let roots = Roots {
+        projects: vec![p.clone()],
+        ..Default::default()
+    };
+    let c = catalog::scan(&h, &roots, &AtomicBool::default());
+    let plan = CopyPlan {
+        sources: vec![p.join(".agents/skills/review")],
+        targets: vec![batch::Target::new(Some(&p), 3)],
+        ..Default::default()
+    };
+    let items = batch::inspect(&plan, &roots);
+    assert!(!distribute::safe_drop(&plan, &items, &c));
+    let mut app = Client::new(roots);
+    app.started = true;
+    app.catalog = c;
+    app.scope = Scope::Project(p.clone());
+    app.batch.expanded = Some(p);
+    app.recount();
+    app.rebuild();
+    let mut ctx = Context::new(palette());
+    let mut target = Offscreen::new(930., 580., 1.).unwrap();
+    ready(&mut ctx, &mut target, &mut app);
+    if std::env::var_os("CHECK_UI").is_some() {
+        snapshot(&target, "target/compact.png");
+    }
+}

@@ -4,6 +4,9 @@ use catalog::{AGENTS, CUSTOM, SHARED};
 use cpui::Shortcut;
 #[derive(Default)]
 pub struct Batch {
+    pub next: Option<batch::Mode>,
+    pub auto: Option<u64>,
+    pub expanded: Option<PathBuf>,
     pub marked: HashSet<PathBuf>,
     pub anchor: Option<usize>,
     pub generation: u64,
@@ -53,6 +56,12 @@ impl Client {
         list
     }
     pub fn begin(&mut self, ui: &mut Ui, sources: Vec<PathBuf>, target: Option<Target>) {
+        let explicit = self.batch.next.take();
+        let allow = target.is_some()
+            && explicit.is_none()
+            && !self.scanning
+            && !self.discovery.incomplete
+            && !self.filters.effective;
         let agent = target.as_ref().map_or(SHARED, |t| t.agent);
         let owned = self
             .history
@@ -62,6 +71,7 @@ impl Client {
             .map(|r| (r.item.dst.clone(), r.item.src.clone()))
             .collect();
         self.plan = Some(CopyPlan {
+            mode: explicit.unwrap_or_default(),
             owned,
             sources,
             targets: target.into_iter().collect(),
@@ -69,6 +79,7 @@ impl Client {
             ..Default::default()
         });
         self.prepare(ui);
+        self.batch.auto = allow.then_some(self.batch.generation);
         ui.open_dialog("copy");
     }
     pub fn prepare(&mut self, ui: &Ui) {
@@ -80,8 +91,12 @@ impl Client {
             plan.origins = moving::origins(&self.catalog, &self.scope, &self.roots)
         }
         let roots = self.roots.clone();
-        self.task(ui)
-            .spawn(move || Update::Preview(id, batch::inspect(&plan, &roots)));
+        let data = self.catalog.clone();
+        self.task(ui).spawn(move || {
+            let mut items = batch::inspect(&plan, &roots);
+            explain(&mut items, &data, &plan);
+            Update::Preview(id, items)
+        });
     }
     pub fn multi_bar(&mut self, ui: &mut Ui) {
         ui.row().w_fill().px(9).h(36).gap(5).children(|ui| {
@@ -112,6 +127,14 @@ impl Client {
             .muted()
             .w_fill()
             .truncate();
+            if ui
+                .button(self.batch.next.map_or("放置", |m| m.title()))
+                .ghost()
+                .small()
+                .clicked()
+            {
+                ui.open_dialog("place")
+            }
             if (ui
                 .button("添加到…")
                 .small()
@@ -163,9 +186,12 @@ impl Client {
             });
             let mut remove=None;
             ui.scroll().h(76).w_fill().children(|ui|{ui.column().w_fill().children(|ui|{
-                for (i,t) in plan.targets.iter().enumerate(){
+                for (i,t) in plan.targets.iter_mut().enumerate(){
                     ui.row().w_fill().gap(4).children(|ui|{
-                        ui.text(format!("{} · {}",AGENTS[t.agent].name,brief(&t.folder))).truncate_middle().w_fill();
+                        if t.agent!=CUSTOM&&ui.select(&mut t.agent,&agents).w(150).changed(){
+                            t.folder=catalog::destination(t.agent,if t.base==home(){None}else{Some(&t.base)});changed=true
+                        }
+                        ui.text(brief(&t.folder)).truncate_middle().w_fill();
                         if ui.button("移出").small().ghost().clicked(){remove=Some(i)}
                     });
                 }
@@ -191,6 +217,7 @@ impl Client {
                 }
             });});
             let mode=plan.mode;
+            let auto=self.batch.auto.take()==Some(self.batch.generation)&&!self.copying&&!self.scanning&&!ui.key_pressed(cpui::Key::Escape)&&safe_drop(plan,items,&self.catalog);
             if let Some(index)=resolve{
                 let id=self.batch.generation;let item=items[index].clone();
                 self.conflict=conflict::Conflict{row:Some(index),diff:"正在比较…".into(),..Default::default()};
@@ -202,8 +229,8 @@ impl Client {
                 ui.close_dialog("copy");ui.open_dialog("conflict");return
             }
             ui.row().w_fill().gap(8).justify_end().children(|ui|{
-                if ui.button("取消").ghost().clicked(){ui.close_dialog("copy")}
-                if ui.button(format!("确认{} {ready} 项",mode.title())).primary().disabled(ready==0||self.copying).clicked(){
+                if ui.button("取消").ghost().clicked(){ui.close_dialog("copy");return}
+                if ui.button(format!("确认{} {ready} 项",mode.title())).primary().disabled(ready==0||self.copying).clicked()||auto{
                     let mut items=self.batch.preview.take().unwrap();let prior=self.catalog.clone();let roots=self.roots.clone();
                     self.copying=true;self.batch.cancel=Arc::default();let cancel=self.batch.cancel.clone();
                     self.task(ui).spawn(move||{if mode==batch::Mode::Move||items.iter().any(|i|i.mode==batch::Mode::Replace){moving::recheck(&mut items,roots,&prior)}Update::Finished(batch::execute(&batch::journal(),items,&cancel))});
@@ -267,5 +294,189 @@ impl Client {
                     }
                 });
             });
+    }
+}
+
+impl Client {
+    pub fn drop_point(&mut self, ui: &mut Ui, dir: &Path, agent: usize, label: String) {
+        let response = ui.button(label).ghost().small().w_fill().response();
+        ui.tooltip(
+            &response,
+            format!(
+                "拖入或点击分发到 {}",
+                brief(&Target::new(Some(dir), agent).folder)
+            ),
+        );
+        if response.clicked() && !self.copying {
+            let sources: Vec<_> = if !self.batch.marked.is_empty() {
+                self.batch.marked.iter().cloned().collect()
+            } else {
+                self.selected
+                    .iter()
+                    .map(|i| self.catalog.skills[*i].path.clone())
+                    .collect()
+            };
+            if sources.is_empty() {
+                self.status = "请先选择技能".into()
+            } else {
+                self.begin(ui, sources, Some(Target::new(Some(dir), agent)));
+                self.batch.auto = None;
+            }
+        }
+        let mut drop = ui.drop_target::<Vec<PathBuf>>(&response);
+        if drop.hovered() && !self.copying {
+            let t = Target::new(Some(dir), agent);
+            self.batch.hint = brief(&t.folder);
+            if let Some(src) = drop.drop() {
+                self.begin(ui, src, Some(t))
+            }
+        }
+    }
+    pub fn shortcuts(&mut self, ui: &mut Ui) -> Option<usize> {
+        if ui.shortcut_pressed(Shortcut::command('b')) && self.selected.is_some() {
+            ui.open_dialog("compare")
+        }
+        let down = ui.shortcut_pressed(Shortcut::command('j'))
+            || ui.shortcut_pressed(Shortcut::command('j').shift());
+        let up = ui.shortcut_pressed(Shortcut::command('k'))
+            || ui.shortcut_pressed(Shortcut::command('k').shift());
+        if !up && !down {
+            return None;
+        }
+        let visible = self.visible();
+        let current = visible
+            .iter()
+            .position(|i| Some(*i) == self.selected)
+            .unwrap_or_default();
+        let at = if down {
+            (current + 1).min(visible.len().saturating_sub(1))
+        } else {
+            current.saturating_sub(1)
+        };
+        let next = *visible.get(at)?;
+        if self.batch.anchor.is_none() {
+            self.batch.anchor = self.selected
+        }
+        self.mark(next, false, ui.input().shift);
+        self.select(ui, next, false);
+        self.rows
+            .iter()
+            .position(|r| matches!(r,Row::Skill(i) if *i==next))
+    }
+    pub fn placement_ui(&mut self, ui: &mut Ui) {
+        ui.dialog("place")
+            .title("选择操作后放置")
+            .w(450)
+            .children(|ui| {
+                ui.text("仅对下一次拖拽生效。松手后显示完整预览。")
+                    .w_fill()
+                    .muted();
+                for mode in [
+                    batch::Mode::Copy,
+                    batch::Mode::Link,
+                    batch::Mode::Move,
+                    batch::Mode::Convert,
+                ] {
+                    if ui.button(mode.title()).outline().w_fill().clicked() {
+                        self.batch.next = Some(mode);
+                        ui.close_dialog("place")
+                    }
+                }
+            });
+    }
+}
+pub fn safe_drop(plan: &CopyPlan, items: &[Change], catalog: &Catalog) -> bool {
+    let ([item], [target]) = (items, plan.targets.as_slice()) else {
+        return false;
+    };
+    if !item.ready
+        || plan.mode != batch::Mode::Copy
+        || !(2..=6).contains(&target.agent)
+        || item.dst.parent() != Some(&target.folder)
+        || !target.folder.is_dir()
+        || target.folder.canonicalize().as_ref().ok() != Some(&target.folder)
+    {
+        return false;
+    }
+    let Some(skill) = catalog.skills.iter().find(|s| s.path == item.src) else {
+        return false;
+    };
+    if skill.entries.len() != 1 || skill.linked() || skill.entries[0].agent >= catalog::MANAGED {
+        return false;
+    }
+    let same = if target.base == home() {
+        skill.entries[0].project.is_none()
+    } else {
+        skill.entries[0].location().as_ref() == Some(&target.base)
+    };
+    same && !catalog.skills.iter().any(|s| {
+        s.title == skill.title
+            && s.entries
+                .iter()
+                .any(|e| availability::accepts(target.agent, e.agent))
+    }) && !catalog.skills.iter().flat_map(|s| &s.entries).any(|e| {
+        e.linked
+            && e.path
+                .parent()
+                .is_some_and(|p| p.canonicalize().is_ok_and(|d| d == target.folder))
+    })
+}
+pub fn explain(items: &mut [Change], data: &Catalog, plan: &CopyPlan) {
+    for item in items.iter_mut().filter(|c| c.ready) {
+        let Some(source) = data.skills.iter().find(|s| s.path == item.src) else {
+            item.ready = false;
+            item.info = "来源不再可用".into();
+            continue;
+        };
+        if source
+            .entries
+            .iter()
+            .all(|e| e.project.as_ref().is_some_and(|p| data.offline.contains(p)))
+        {
+            item.ready = false;
+            item.info = "来源离线".into();
+            continue;
+        }
+        if let Some(t) = plan.targets.iter().find(|t| t.folder == item.folder) {
+            let a = if item
+                .dst
+                .parent()
+                .is_some_and(|p| p.ends_with(".agents/skills"))
+            {
+                SHARED
+            } else {
+                t.agent
+            };
+            let readers = AGENTS[..SHARED]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| availability::accepts(*i, a))
+                .map(|(_, a)| a.name)
+                .collect::<Vec<_>>();
+            if !readers.is_empty() {
+                item.info
+                    .push_str(&format!(" · 可能读取 {}", readers.join("、")))
+            }
+            if t.base != home()
+                && source
+                    .entries
+                    .iter()
+                    .any(|e| e.project.is_none() && availability::accepts(t.agent, e.agent))
+            {
+                item.info
+                    .push_str(" · 预计已从全局继承，继续将另存项目入口")
+            }
+            if data.skills.iter().any(|s| {
+                s.title == source.title
+                    && s.path != item.src
+                    && s.entries.iter().any(|e| {
+                        availability::accepts(t.agent, e.agent)
+                            && (e.project.is_none()
+                                || e.project.as_ref().is_some_and(|p| t.base.starts_with(p)))
+                    })
+            }) {
+                item.info.push_str(" · 已有同名调用，请核对优先级")
+            }
+        }
     }
 }
