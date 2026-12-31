@@ -208,6 +208,19 @@ impl Client {
                         self.prepare(ui);
                         ui.open_dialog("copy")
                     }
+                    if self.batch.results.iter().any(|r| r.state == "成功")
+                        && ui.button("撤销本批").outline().clicked()
+                    {
+                        let rows = self
+                            .batch
+                            .results
+                            .iter()
+                            .filter(|r| r.state == "成功")
+                            .cloned()
+                            .collect();
+                        ui.close_dialog("results");
+                        self.request_undo(ui, rows)
+                    }
                     if ui.button("完成").primary().clicked() {
                         ui.close_dialog("results")
                     }

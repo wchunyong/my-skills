@@ -153,6 +153,7 @@ impl Client {
                 });
             });
         }
+        self.history_ui(ui);
         self.distribute(ui);
         self.compare_ui(ui);
         self.filters(ui);
@@ -237,6 +238,16 @@ impl Client {
                 {
                     self.discovery.volumes.clear();
                     ui.open_dialog("discover")
+                }
+                if ui
+                    .button("操作记录与撤销")
+                    .ghost()
+                    .small()
+                    .w_fill()
+                    .disabled(self.copying)
+                    .clicked()
+                {
+                    ui.open_dialog("history")
                 }
                 if ui.button("管理扫描范围").ghost().small().w_fill().clicked() {
                     ui.open_dialog("roots")

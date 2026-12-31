@@ -37,6 +37,8 @@ pub struct Change {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Record {
+    #[serde(default)]
+    pub group: String,
     pub id: String,
     pub time: u64,
     pub item: Change,
@@ -233,9 +235,11 @@ pub fn apply(log: &Path, r: &Record) -> io::Result<()> {
     result
 }
 pub fn execute(log: &Path, items: Vec<Change>, cancel: &AtomicBool) -> Vec<Record> {
+    let group = unique();
     let mut results = vec![];
     for item in items {
         let mut r = Record {
+            group: group.clone(),
             id: unique(),
             item,
             time: refresh::now(),
