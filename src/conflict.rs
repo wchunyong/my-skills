@@ -139,7 +139,25 @@ impl Client {
                 let mut next = c.clone();
                 let mut resolved = false;
                 ui.row().w_fill().gap(6).children(|ui| {
-                    if ui.button("保持跳过").ghost().clicked() {
+                    if c.info.contains("争用")
+                        && !c.dst.exists()
+                        && !c.dst.is_symlink()
+                        && !items.iter().any(|x| x.ready && x.dst == c.dst)
+                        && ui.button("采用此来源").outline().clicked()
+                    {
+                        next.ready = true;
+                        next.info = "已选择此来源 · 新增副本".into();
+                        resolved = true
+                    }
+                    if ui
+                        .button(if c.ready {
+                            "保留双方"
+                        } else {
+                            "保持跳过"
+                        })
+                        .ghost()
+                        .clicked()
+                    {
                         resolved = true
                     }
                     if ui.button("另存为副本").outline().clicked() {
