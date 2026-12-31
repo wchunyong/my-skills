@@ -5,6 +5,7 @@ mod discovery;
 mod distribute;
 mod history;
 mod links;
+mod moving;
 mod package;
 mod projects;
 mod reader;

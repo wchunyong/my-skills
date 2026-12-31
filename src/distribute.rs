@@ -75,7 +75,10 @@ impl Client {
         self.batch.generation += 1;
         let id = self.batch.generation;
         self.batch.preview = None;
-        let plan = self.plan.clone().unwrap();
+        let mut plan = self.plan.clone().unwrap();
+        if plan.mode == batch::Mode::Move && !self.discovery.incomplete && !self.scanning {
+            plan.origins = moving::origins(&self.catalog, &self.scope, &self.roots)
+        }
         let roots = self.roots.clone();
         self.task(ui)
             .spawn(move || Update::Preview(id, batch::inspect(&plan, &roots)));
@@ -146,7 +149,7 @@ impl Client {
             let mut changed=false;
             let old=plan.mode;
             ui.segmented(&mut plan.mode).small().children(|g|{
-                g.item(batch::Mode::Copy,"独立复制");g.item(batch::Mode::Link,"建立软链接");g.item(batch::Mode::Convert,"链接转副本");
+                g.item(batch::Mode::Copy,"独立复制");g.item(batch::Mode::Link,"建立软链接");g.item(batch::Mode::Convert,"链接转副本");g.item(batch::Mode::Move,"移动");
             });
             changed|=old!=plan.mode;
             let agents=[SHARED,0,1,2,3,4,5,6].map(|i|(i,AGENTS[i].name));
@@ -170,6 +173,7 @@ impl Client {
             if let Some(i)=remove{plan.targets.remove(i);changed=true}
             ui.text(match plan.mode{
                 batch::Mode::Link=>"修改原件会影响全部引用者。原件被移动、分支切换或换电脑后链接可能失效。",
+                batch::Mode::Move=>"仅允许一对一移动。先备份和校验，再撤下独立原入口。存在引用或扫描未完成时请用复制。",
                 batch::Mode::Convert=>"选择原链接所在的目标目录。转换后副本独立维护，原件保留。",
                 _=>"独立副本保留原件。共享目录可能被多个 Agent 读取。分发到全局前请检查私有资料和项目路径。"
             }).muted().w_fill();
@@ -187,9 +191,9 @@ impl Client {
             let mode=plan.mode;ui.row().w_fill().gap(8).justify_end().children(|ui|{
                 if ui.button("取消").ghost().clicked(){ui.close_dialog("copy")}
                 if ui.button(format!("确认{} {ready} 项",mode.title())).primary().disabled(ready==0||self.copying).clicked(){
-                    let items=self.batch.preview.take().unwrap();
+                    let mut items=self.batch.preview.take().unwrap();let prior=self.catalog.clone();let roots=self.roots.clone();
                     self.copying=true;self.batch.cancel=Arc::default();let cancel=self.batch.cancel.clone();
-                    self.task(ui).spawn(move||Update::Finished(batch::execute(&batch::journal(),items,&cancel)));
+                    self.task(ui).spawn(move||{if mode==batch::Mode::Move{moving::recheck(&mut items,roots,&prior)}Update::Finished(batch::execute(&batch::journal(),items,&cancel))});
                     ui.close_dialog("copy");
                 }
             });
