@@ -53,6 +53,7 @@ pub fn read(log: &Path) -> Vec<Record> {
 }
 pub fn writable(r: &Roots, p: &Path) -> bool {
     !r.blocks(p)
+        && !sources::managed(p)
         && (r
             .projects
             .iter()
@@ -69,6 +70,7 @@ pub fn writable(r: &Roots, p: &Path) -> bool {
 pub fn check_undo(r: &Record, roots: &Roots, data: &Catalog) -> io::Result<()> {
     let c = &r.item;
     if (!unresolved(r) && (r.state != "成功" || refresh::now().saturating_sub(r.time) > TTL))
+        || roots.intersects(&c.dst)
         || !writable(roots, &c.dst)
         || !writable(roots, &c.folder)
     {

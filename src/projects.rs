@@ -7,11 +7,9 @@ impl Roots {
     pub fn permits(&self, p: &Path) -> bool {
         !self.blocks(p)
             && !self.ignored.iter().any(|i| p.starts_with(i))
-            && self
-                .projects
-                .iter()
-                .chain(&self.parents)
-                .any(|root| p.starts_with(root))
+            && self.projects.iter().chain(&self.parents).any(|root| {
+                p.starts_with(root) && !(root.parent().is_none() && p.starts_with("/Volumes"))
+            })
     }
     pub fn remember(&mut self, data: &Catalog) {
         self.known = data

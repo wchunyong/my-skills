@@ -135,7 +135,24 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
     let mut changes: Vec<Change> = vec![];
     let mut taken = HashMap::<String, usize>::new();
     for src in &plan.sources {
-        let stamp = revision(src).map_err(|e| e.to_string());
+        let stamp = if roots.intersects(src) {
+            Err("包内包含排除位置".into())
+        } else {
+            revision(src)
+                .and_then(|hash| {
+                    use std::io::Read;
+                    let mut bytes = vec![];
+                    fs::File::open(src.join("SKILL.md"))?
+                        .take(8192)
+                        .read_to_end(&mut bytes)?;
+                    let (name, description) = catalog::header(&String::from_utf8_lossy(&bytes));
+                    if name.is_empty() || description.is_empty() {
+                        return Err(io::Error::other("技能头信息不完整，禁止分发"));
+                    }
+                    Ok(hash)
+                })
+                .map_err(|e| e.to_string())
+        };
         for (idx, t) in plan.targets.iter().enumerate() {
             if plan
                 .retry
@@ -168,8 +185,8 @@ pub fn inspect(plan: &CopyPlan, roots: &Roots) -> Vec<Change> {
                 let physical = resolve(&t.base, &t.folder)?;
                 let dst = physical.join(src.file_name().ok_or(io::Error::other("无效来源"))?);
                 if sources::managed(&dst)
-                    || roots.blocks(&c.dst)
-                    || roots.blocks(&dst)
+                    || roots.intersects(&c.dst)
+                    || roots.intersects(&dst)
                     || roots.blocks(src)
                     || physical.starts_with(src)
                     || src.starts_with(&dst) && &dst != src

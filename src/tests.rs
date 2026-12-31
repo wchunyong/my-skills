@@ -876,3 +876,37 @@ fn mixed_target_operations_and_failed_retry() {
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].dst, items[1].dst);
 }
+
+#[test]
+fn volume_grants_and_excluded_package_resources() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    fixture(&h, "app/.agents/skills/review");
+    let src = h.join("app/.agents/skills/review");
+    let r = Roots {
+        projects: vec![h.join("app")],
+        excluded: vec![src.join("scripts")],
+        ..Default::default()
+    };
+    let plan = CopyPlan {
+        targets: vec![batch::Target::new(Some(&h.join("app")), 1)],
+        sources: vec![src.clone()],
+        ..Default::default()
+    };
+    assert!(
+        catalog::scan(&h, &r, &AtomicBool::default())
+            .skills
+            .is_empty()
+    );
+    assert!(!batch::inspect(&plan, &r)[0].ready);
+    let mut scopes = Roots {
+        parents: vec![PathBuf::from("/")],
+        ..Default::default()
+    };
+    let project = Path::new("/Volumes/Portable/work");
+    assert!(!scopes.permits(project));
+    scopes.parents.push("/Volumes/Portable".into());
+    assert!(scopes.permits(project));
+    fs::write(src.join("SKILL.md"), "not a package").unwrap();
+    assert!(!batch::inspect(&plan, &Roots::default())[0].ready);
+}
